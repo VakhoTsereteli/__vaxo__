@@ -43,6 +43,8 @@ SIX_SEVEN_REPLIES = (
     "🏀 **Six-Seven!** LaMelo ამაყობს შენით ({user_count}-ეჯერ | სერვერზე სულ: **{guild_total}**)",
 )
 
+MAX_PRIZE_TIMEOUT_MINUTES = 10
+
 MEDALS = ("🥇", "🥈", "🥉")
 
 logging.basicConfig(
@@ -120,6 +122,55 @@ class UserYapStats:
     username: str = ""
 
 
+@dataclass
+class TimeoutPrizeToken:
+    user_id: int
+    used: bool = False
+    granted_for_date: str = ""
+    expires_at: str = ""
+
+    def is_expired(self, now: datetime) -> bool:
+        if not self.expires_at:
+            return False
+        try:
+            expiry = datetime.fromisoformat(self.expires_at)
+        except ValueError:
+            return False
+        return now.timestamp() >= expiry.timestamp()
+
+
+def can_timeout_member(guild: discord.Guild, member: discord.Member) -> tuple[bool, str]:
+    me = guild.me
+    if me is None:
+        return False, "ბოტის Member ობიექტი ვერ მოიძებნა."
+    if not me.guild_permissions.moderate_members:
+        return False, "ბოტს არ აქვს Timeout Members (Moderate Members) უფლება."
+    if member.id == guild.owner_id:
+        return False, "სერვერის მფლობელზე (Owner) timeout შეუძლებელია."
+    if member.guild_permissions.administrator:
+        return False, "Administrator უფლების მქონე მომხმარებელზე timeout შეუძლებელია."
+    if me.top_role <= member.top_role:
+        return False, "ბოტის როლი უნდა იყოს სამიზნის უმაღლეს როლზე მაღლა."
+    return True, ""
+
+
+_MINUTES_TOKEN_RE = re.compile(r"^(-?\d+)(?:m|min|mins|წთ)?$", re.IGNORECASE)
+
+
+def parse_timeout_args(raw_args: str) -> tuple[int, str]:
+    """Parses optional minutes (default 10) and optional reason from command args."""
+    cleaned = raw_args.strip()
+    if not cleaned:
+        return MAX_PRIZE_TIMEOUT_MINUTES, ""
+    parts = cleaned.split(None, 1)
+    match = _MINUTES_TOKEN_RE.match(parts[0])
+    if match:
+        minutes = int(match.group(1))
+        reason = parts[1].strip() if len(parts) > 1 else ""
+        return minutes, reason
+    return MAX_PRIZE_TIMEOUT_MINUTES, cleaned
+
+
 def _strip_discord_noise(content: str) -> str:
     text = URL_RE.sub(" ", content)
     text = TIMESTAMP_RE.sub(" ", text)
@@ -178,6 +229,7 @@ class YapStatsStore:
         self.last_channel: dict[int, int] = {}
         self.six_seven_total: dict[int, dict[int, int]] = {}
         self.six_seven_daily: dict[int, dict[int, int]] = {}
+        self.timeout_tokens: dict[int, TimeoutPrizeToken] = {}
         self.load()
 
     def load(self) -> None:
@@ -213,6 +265,16 @@ class YapStatsStore:
                 int(gid): {int(uid): int(count) for uid, count in users.items()}
                 for gid, users in raw.get("six_seven_daily", {}).items()
             }
+            self.timeout_tokens = {
+                int(gid): TimeoutPrizeToken(
+                    user_id=int(t["user_id"]),
+                    used=bool(t.get("used", False)),
+                    granted_for_date=str(t.get("granted_for_date", "")),
+                    expires_at=str(t.get("expires_at", "")),
+                )
+                for gid, t in raw.get("timeout_tokens", {}).items()
+                if isinstance(t, dict) and "user_id" in t
+            }
         except Exception as exc:
             logger.warning("yap_stats.json-ის წაკითხვა ვერ მოხერხდა (%s) — იწყება სუფთა სტატისტიკით.", exc)
             self.daily = {}
@@ -220,6 +282,7 @@ class YapStatsStore:
             self.last_channel = {}
             self.six_seven_total = {}
             self.six_seven_daily = {}
+            self.timeout_tokens = {}
 
     def save(self) -> None:
         payload = {
@@ -239,6 +302,9 @@ class YapStatsStore:
             "six_seven_daily": {
                 str(gid): {str(uid): count for uid, count in users.items()}
                 for gid, users in self.six_seven_daily.items()
+            },
+            "timeout_tokens": {
+                str(gid): asdict(token) for gid, token in self.timeout_tokens.items()
             },
         }
         tmp_path = self.path.with_suffix(".json.tmp")
@@ -325,6 +391,29 @@ class YapStatsStore:
         self.save()
         return guild_wins[user_id]
 
+    def grant_timeout_token(
+        self,
+        guild_id: int,
+        user_id: int,
+        date_label: str,
+        expires_at: datetime,
+    ) -> TimeoutPrizeToken:
+        token = TimeoutPrizeToken(
+            user_id=user_id,
+            used=False,
+            granted_for_date=date_label,
+            expires_at=expires_at.isoformat(timespec="seconds"),
+        )
+        self.timeout_tokens[guild_id] = token
+        self.save()
+        return token
+
+    def mark_timeout_token_used(self, guild_id: int) -> None:
+        token = self.timeout_tokens.get(guild_id)
+        if token is not None:
+            token.used = True
+            self.save()
+
 
 class YapLeaderboardBot(commands.Bot):
     def __init__(self, config: BotConfig) -> None:
@@ -341,6 +430,7 @@ class YapLeaderboardBot(commands.Bot):
         self.config = config
         self.tz = ZoneInfo(config.timezone)
         self.store = YapStatsStore()
+        self.timeout_lock = asyncio.Lock()
         self._scheduler_task: Optional[asyncio.Task[None]] = None
 
     async def setup_hook(self) -> None:
@@ -524,6 +614,13 @@ class YapLeaderboardBot(commands.Bot):
 
             winner_id, winner_stats = ranked[0]
             total_wins = self.store.increment_win(guild_id, winner_id)
+            next_expiry = next_daily_run(now, self.config.announce_hour, self.config.announce_minute)
+            self.store.grant_timeout_token(
+                guild_id=guild_id,
+                user_id=winner_id,
+                date_label=date_label,
+                expires_at=next_expiry,
+            )
 
             logger.info(
                 "🏆 [%s] დღის Top Yapper: ID=%s (%d სიმბოლო, %d მესიჯი, მაქს=%d, სულ მოგებები=%d)",
@@ -540,6 +637,8 @@ class YapLeaderboardBot(commands.Bot):
                 f"დღეს ყველაზე გრძელი ტექსტები დაწერა — ჯამში **{winner_stats.chars}** სიმბოლო "
                 f"(**{winner_stats.messages}** მესიჯი, ყველაზე გრძელი: `{winner_stats.longest_message}` სიმბოლო).",
                 f"👑 სულ მოგებული დღეები: **{total_wins}**",
+                f"🔨 **პრიზი:** შემდეგ რაუნდამდე გაქვს **1 timeout** (მაქს. {MAX_PRIZE_TIMEOUT_MINUTES} წთ) ნებისმიერის წინააღმდეგ! "
+                f"გამოყენება: `!timeout @მომხმარებელი [წუთები 1-{MAX_PRIZE_TIMEOUT_MINUTES}] [მიზეზი]`",
             ]
 
             if len(ranked) > 1:
@@ -597,10 +696,17 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         remaining = format_time_until(now, next_run)
 
         guild_stats = bot.store.daily.get(ctx.guild.id, {})
+        token = bot.store.timeout_tokens.get(ctx.guild.id)
+        token_line = ""
+        if token is not None and not token.is_expired(now):
+            status_text = "გამოყენებულია ✅" if token.used else "აქტიურია 🔥"
+            token_line = f"\n🔨 დღის timeout უფლება: <@{token.user_id}> ({status_text})"
+
         if not guild_stats:
             await ctx.send(
                 f"🤫 დღეს ჯერჯერობით არავინ yap-ავს.\n"
-                f"⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში)."
+                f"⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}",
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
@@ -618,7 +724,7 @@ def register_commands(bot: YapLeaderboardBot) -> None:
                 f"(ყველაზე გრძელი მესიჯი: `{stats.longest_message}`, მესიჯები: {stats.messages})"
             )
         lines.append(
-            f"\n⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში)."
+            f"\n⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}"
         )
         await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
@@ -664,6 +770,103 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ**{today_suffix}")
         await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
+    @bot.command(name="timeout", aliases=["to"])
+    async def prize_timeout(
+        ctx: commands.Context[YapLeaderboardBot],
+        member: discord.Member,
+        *,
+        args: str = "",
+    ) -> None:
+        if ctx.guild is None:
+            return
+
+        async with bot.timeout_lock:
+            now = datetime.now(bot.tz)
+            token = bot.store.timeout_tokens.get(ctx.guild.id)
+
+            if token is None or token.is_expired(now):
+                await ctx.send("❌ ამჟამად არავის აქვს აქტიური Top Yapper-ის timeout უფლება.")
+                return
+
+            if token.user_id != ctx.author.id:
+                if token.used:
+                    await ctx.send(
+                        f"🚫 ეს უფლება წინა დღის Top Yapper-ს (<@{token.user_id}>) ჰქონდა და უკვე გამოყენებულია.",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                else:
+                    await ctx.send(
+                        f"🚫 timeout-ის უფლება ახლა მხოლოდ Top Yapper-ს (<@{token.user_id}>) აქვს!",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                return
+
+            if token.used:
+                await ctx.send("❌ შენი 1 timeout უკვე გამოყენებული გაქვს — დაელოდე შემდეგ გამარჯვებას!")
+                return
+
+            minutes, reason = parse_timeout_args(args)
+            if minutes < 1 or minutes > MAX_PRIZE_TIMEOUT_MINUTES:
+                await ctx.send(
+                    f"⚠️ ხანგრძლივობა უნდა იყოს **1-დან {MAX_PRIZE_TIMEOUT_MINUTES} წუთამდე** "
+                    f"(შენი timeout უფლება არ დახარჯულა)."
+                )
+                return
+
+            if member.bot:
+                await ctx.send("🤖 ბოტზე timeout-ს ვერ დაადებ (უფლება არ დახარჯულა).")
+                return
+
+            if member.id == ctx.author.id:
+                await ctx.send("😅 საკუთარ თავზე timeout რად გინდა? (უფლება არ დახარჯულა).")
+                return
+
+            if member.is_timed_out():
+                await ctx.send(f"ℹ️ {member.mention} უკვე timeout-ზეა (უფლება არ დახარჯულა).", allowed_mentions=discord.AllowedMentions.none())
+                return
+
+            ok, err_reason = can_timeout_member(ctx.guild, member)
+            if not ok:
+                await ctx.send(
+                    f"❌ {member.mention}-ზე timeout ვერ დაიდება: {err_reason}\n"
+                    f"*(შენი timeout უფლება არ დახარჯულა — შეგიძლია სხვაზე გამოიყენო.)*",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+            audit_reason = (
+                f"Top Yapper ({ctx.author}) prize timeout: {reason}"
+                if reason
+                else f"Top Yapper ({ctx.author}) prize timeout"
+            )
+            try:
+                await member.timeout(timedelta(minutes=minutes), reason=audit_reason)
+            except discord.Forbidden:
+                await ctx.send(
+                    "❌ Discord-მა დაბლოკა timeout — გადაამოწმე ბოტის უფლება და როლის პოზიცია (უფლება არ დახარჯულა)."
+                )
+                return
+            except discord.HTTPException as exc:
+                logger.error("HTTP შეცდომა !timeout-ის დროს: %s", exc)
+                await ctx.send("❌ Discord API შეცდომა — სცადე თავიდან (უფლება არ დახარჯულა).")
+                return
+
+            bot.store.mark_timeout_token_used(ctx.guild.id)
+            logger.info(
+                "🔨 [%s] Top Yapper %s-მ timeout დაადო %s-ს (%d წთ, მიზეზი=%r)",
+                ctx.guild.name,
+                ctx.author,
+                member,
+                minutes,
+                reason,
+            )
+
+            reason_line = f"\n💬 მიზეზი: *{reason}*" if reason else ""
+            await ctx.send(
+                f"🔨👑 **Top Yapper-ის ძალა ამოქმედდა!**\n"
+                f"{ctx.author.mention}-მ {member.mention}-ს დაადო **{minutes} წუთიანი timeout** 🔇{reason_line}"
+            )
+
     @bot.command(name="yapnow")
     @commands.has_permissions(administrator=True)
     async def yapnow(ctx: commands.Context[YapLeaderboardBot]) -> None:
@@ -687,6 +890,14 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             return
         if isinstance(error, commands.MissingPermissions):
             await ctx.send("🚫 ამ ბრძანებისთვის Administrator უფლებაა საჭირო.")
+            return
+        if isinstance(error, commands.MissingRequiredArgument) and ctx.command and ctx.command.name == "timeout":
+            await ctx.send(
+                f"ℹ️ გამოყენება: `!timeout @მომხმარებელი [წუთები 1-{MAX_PRIZE_TIMEOUT_MINUTES}] [მიზეზი]`"
+            )
+            return
+        if isinstance(error, commands.MemberNotFound):
+            await ctx.send("❌ ეგეთი მომხმარებელი ვერ მოიძებნა — დათაგე `@`-ით (მაგ. `!timeout @user 10`).")
             return
         logger.error("ბრძანების შეცდომა (%s): %s", ctx.command, error)
 
