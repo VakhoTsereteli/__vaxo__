@@ -1,0 +1,9 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+*.pem
+bot_state.json
+yap_stats.json
+yap_stats.json.tmp
+stats_history/

@@ -1,0 +1,707 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+from zoneinfo import ZoneInfo
+
+import discord
+from discord.ext import commands
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+STATS_FILE = BASE_DIR / "yap_stats.json"
+HISTORY_DIR = BASE_DIR / "stats_history"
+
+URL_RE = re.compile(r"https?://\S+")
+CUSTOM_EMOJI_RE = re.compile(r"<a?:\w+:\d+>")
+MENTION_RE = re.compile(r"<(?:@!?|@&|#)\d+>")
+TIMESTAMP_RE = re.compile(r"<t:\d+(?::[tTdDfFR])?>")
+
+_SIX_PART = r"(?:6|s+i+(?:x+|q+s+|k+s+)|ს+ი+(?:ქ+|კ+)ს+|ე+ქ+ვ+ს+ი*|e+(?:q|k)+v+s+i*)"
+_SEVEN_PART = r"(?:7|s+e+v+e+n+|ს+ე+ვ+ე+ნ+ი*|შ+ვ+ი+დ+ი*|sh+v+i+d+i*)"
+SIX_SEVEN_RE = re.compile(
+    rf"(?<!\w)(?:"
+    rf"{_SIX_PART}[\s\-–—/.,:'’_]*{_SEVEN_PART}"
+    rf"|s+i+x+t+y+[\s\-–—]*s+e+v+e+n+"
+    rf"|ს+ა+მ+ო+ც+დ+ა+შ+ვ+ი+დ+ი*"
+    rf"|s+a+m+o+c+d+a+sh+v+i+d+i*"
+    rf")(?!\w)",
+    re.IGNORECASE,
+)
+
+SIX_SEVEN_REPLIES = (
+    "🤷‍♂️ **SIXXX-SEVEEEN!** (უკვე **{user_count}-ჯერ** | სერვერზე სულ: **{guild_total}**)",
+    "🙌 **6-7!!** ({user_count}-ეჯერ | სერვერზე სულ: **{guild_total}**)",
+    "🏀 **Six-Seven!** LaMelo ამაყობს შენით ({user_count}-ეჯერ | სერვერზე სულ: **{guild_total}**)",
+)
+
+MEDALS = ("🥇", "🥈", "🥉")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("yap-leaderboard-bot")
+
+
+def _parse_optional_int(value: Optional[str]) -> Optional[int]:
+    if not value or not value.strip():
+        return None
+    try:
+        return int(value.strip())
+    except ValueError as exc:
+        raise ValueError(f"Expected integer ID, got: {value!r}") from exc
+
+
+def _parse_int_range(value: Optional[str], default: int, min_value: int, max_value: int) -> int:
+    parsed = default if (not value or not value.strip()) else int(value.strip())
+    return max(min_value, min(parsed, max_value))
+
+
+def _parse_id_set(value: Optional[str]) -> set[int]:
+    if not value or not value.strip():
+        return set()
+    ids: set[int] = set()
+    for part in value.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            ids.add(int(cleaned))
+    return ids
+
+
+@dataclass(frozen=True)
+class BotConfig:
+    token: str
+    announce_hour: int
+    announce_minute: int
+    timezone: str
+    yap_min_chars: int
+    ignore_user_ids: set[int]
+    announce_channel_id: Optional[int]
+
+    @classmethod
+    def from_env(cls) -> BotConfig:
+        load_dotenv(BASE_DIR / ".env")
+        token = (os.getenv("DISCORD_TOKEN") or "").strip()
+        if not token:
+            raise RuntimeError("DISCORD_TOKEN არ არის მითითებული .env ფაილში.")
+
+        tz_name = (os.getenv("TIMEZONE") or "Asia/Tbilisi").strip()
+        # Validate timezone eagerly
+        ZoneInfo(tz_name)
+
+        ignore_raw = os.getenv("IGNORE_USER_IDS") or os.getenv("IMMUNE_USER_IDS")
+
+        return cls(
+            token=token,
+            announce_hour=_parse_int_range(os.getenv("ANNOUNCE_HOUR"), default=00, min_value=0, max_value=23),
+            announce_minute=_parse_int_range(os.getenv("ANNOUNCE_MINUTE"), default=0, min_value=0, max_value=59),
+            timezone=tz_name,
+            yap_min_chars=_parse_int_range(os.getenv("YAP_MIN_CHARS"), default=1, min_value=1, max_value=100_000),
+            ignore_user_ids=_parse_id_set(ignore_raw),
+            announce_channel_id=_parse_optional_int(os.getenv("ANNOUNCE_CHANNEL_ID")),
+        )
+
+
+@dataclass
+class UserYapStats:
+    chars: int = 0
+    messages: int = 0
+    longest_message: int = 0
+    last_channel_id: Optional[int] = None
+    username: str = ""
+
+
+def _strip_discord_noise(content: str) -> str:
+    text = URL_RE.sub(" ", content)
+    text = TIMESTAMP_RE.sub(" ", text)
+    text = CUSTOM_EMOJI_RE.sub(" ", text)
+    text = MENTION_RE.sub(" ", text)
+    return text
+
+
+def compute_message_chars(message: discord.Message) -> int:
+    text = URL_RE.sub("", message.content)
+    text = TIMESTAMP_RE.sub("", text)
+    text = CUSTOM_EMOJI_RE.sub("x", text)
+    text = MENTION_RE.sub("", text)
+    return len(text.strip())
+
+
+def contains_six_seven(content: str) -> bool:
+    cleaned = _strip_discord_noise(content)
+    return SIX_SEVEN_RE.search(cleaned) is not None
+
+
+def next_daily_run(now: datetime, hour: int, minute: int) -> datetime:
+    tz = now.tzinfo
+    target_date = now.date()
+    candidate = datetime(target_date.year, target_date.month, target_date.day, hour, minute, tzinfo=tz)
+    if candidate <= now:
+        next_date = target_date + timedelta(days=1)
+        candidate = datetime(next_date.year, next_date.month, next_date.day, hour, minute, tzinfo=tz)
+    return candidate
+
+
+def current_round_date_label(now: datetime, announce_hour: int, announce_minute: int) -> str:
+    """Returns YYYY-MM-DD for the day ending at `now` (e.g. 01:00 on Dec 15 -> 2026-12-14)."""
+    shifted = now - timedelta(hours=announce_hour, minutes=announce_minute, seconds=1)
+    return shifted.strftime("%Y-%m-%d")
+
+
+def format_time_until(now: datetime, target: datetime) -> str:
+    total_minutes = max(0, int((target.timestamp() - now.timestamp()) // 60))
+    hours, minutes = divmod(total_minutes, 60)
+    if hours > 0:
+        return f"{hours} სთ {minutes} წთ"
+    return f"{minutes} წთ"
+
+
+class YapStatsStore:
+    """Persists daily yap stats, all-time wins, 6-7 counters, and non-overwriting daily JSON archives."""
+
+    def __init__(self, path: Path = STATS_FILE, history_dir: Path = HISTORY_DIR) -> None:
+        self.path = path
+        self.history_dir = history_dir
+        self.daily: dict[int, dict[int, UserYapStats]] = {}
+        self.wins: dict[int, dict[int, int]] = {}
+        self.last_channel: dict[int, int] = {}
+        self.six_seven_total: dict[int, dict[int, int]] = {}
+        self.six_seven_daily: dict[int, dict[int, int]] = {}
+        self.load()
+
+    def load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            self.daily = {
+                int(gid): {
+                    int(uid): UserYapStats(
+                        chars=int(u.get("chars", 0)),
+                        messages=int(u.get("messages", 0)),
+                        longest_message=int(u.get("longest_message", 0)),
+                        last_channel_id=int(u["last_channel_id"]) if u.get("last_channel_id") is not None else None,
+                        username=str(u.get("username", "")),
+                    )
+                    for uid, u in users.items()
+                }
+                for gid, users in raw.get("daily", {}).items()
+            }
+            self.wins = {
+                int(gid): {int(uid): int(count) for uid, count in users.items()}
+                for gid, users in raw.get("wins", {}).items()
+            }
+            self.last_channel = {
+                int(gid): int(cid) for gid, cid in raw.get("last_channel", {}).items()
+            }
+            self.six_seven_total = {
+                int(gid): {int(uid): int(count) for uid, count in users.items()}
+                for gid, users in raw.get("six_seven_total", {}).items()
+            }
+            self.six_seven_daily = {
+                int(gid): {int(uid): int(count) for uid, count in users.items()}
+                for gid, users in raw.get("six_seven_daily", {}).items()
+            }
+        except Exception as exc:
+            logger.warning("yap_stats.json-ის წაკითხვა ვერ მოხერხდა (%s) — იწყება სუფთა სტატისტიკით.", exc)
+            self.daily = {}
+            self.wins = {}
+            self.last_channel = {}
+            self.six_seven_total = {}
+            self.six_seven_daily = {}
+
+    def save(self) -> None:
+        payload = {
+            "daily": {
+                str(gid): {str(uid): asdict(stats) for uid, stats in users.items()}
+                for gid, users in self.daily.items()
+            },
+            "wins": {
+                str(gid): {str(uid): count for uid, count in users.items()}
+                for gid, users in self.wins.items()
+            },
+            "last_channel": {str(gid): cid for gid, cid in self.last_channel.items()},
+            "six_seven_total": {
+                str(gid): {str(uid): count for uid, count in users.items()}
+                for gid, users in self.six_seven_total.items()
+            },
+            "six_seven_daily": {
+                str(gid): {str(uid): count for uid, count in users.items()}
+                for gid, users in self.six_seven_daily.items()
+            },
+        }
+        tmp_path = self.path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, self.path)
+
+    def save_daily_archive(
+        self,
+        date_label: str,
+        archived_at: str,
+        guilds_archive: dict[str, dict],
+    ) -> Optional[Path]:
+        """Saves a completed day's snapshot into stats_history/ without ever overwriting existing files."""
+        if not guilds_archive:
+            return None
+
+        self.history_dir.mkdir(parents=True, exist_ok=True)
+        target_path = self.history_dir / f"{date_label}.json"
+        suffix = 2
+        while target_path.exists():
+            target_path = self.history_dir / f"{date_label}_{suffix}.json"
+            suffix += 1
+
+        payload = {
+            "date": date_label,
+            "archived_at": archived_at,
+            "guilds": guilds_archive,
+        }
+        tmp_path = target_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, target_path)
+        logger.info("💾 დღის სტატისტიკა დაარქივდა: %s", target_path)
+        return target_path
+
+    def record_message(
+        self,
+        guild_id: int,
+        user_id: int,
+        channel_id: int,
+        chars: int,
+        username: str = "",
+    ) -> None:
+        guild_stats = self.daily.setdefault(guild_id, {})
+        user_stats = guild_stats.setdefault(user_id, UserYapStats())
+        user_stats.chars += chars
+        user_stats.messages += 1
+        if chars > user_stats.longest_message:
+            user_stats.longest_message = chars
+        user_stats.last_channel_id = channel_id
+        if username:
+            user_stats.username = username
+        self.last_channel[guild_id] = channel_id
+        self.save()
+
+    def record_six_seven(self, guild_id: int, user_id: int, channel_id: int) -> tuple[int, int]:
+        """Records a 6-7 use and returns (user_total_count, guild_total_count)."""
+        guild_total_map = self.six_seven_total.setdefault(guild_id, {})
+        guild_total_map[user_id] = guild_total_map.get(user_id, 0) + 1
+
+        guild_daily_map = self.six_seven_daily.setdefault(guild_id, {})
+        guild_daily_map[user_id] = guild_daily_map.get(user_id, 0) + 1
+
+        self.last_channel[guild_id] = channel_id
+        self.save()
+        return guild_total_map[user_id], sum(guild_total_map.values())
+
+    def pop_guild_daily(self, guild_id: int) -> tuple[dict[int, UserYapStats], dict[int, int]]:
+        yap_data = self.daily.pop(guild_id, {})
+        six_seven_data = self.six_seven_daily.pop(guild_id, {})
+        self.save()
+        return yap_data, six_seven_data
+
+    def pop_all_daily(self) -> tuple[dict[int, dict[int, UserYapStats]], dict[int, dict[int, int]]]:
+        yap_data = self.daily
+        six_seven_data = self.six_seven_daily
+        self.daily = {}
+        self.six_seven_daily = {}
+        self.save()
+        return yap_data, six_seven_data
+
+    def increment_win(self, guild_id: int, user_id: int) -> int:
+        guild_wins = self.wins.setdefault(guild_id, {})
+        guild_wins[user_id] = guild_wins.get(user_id, 0) + 1
+        self.save()
+        return guild_wins[user_id]
+
+
+class YapLeaderboardBot(commands.Bot):
+    def __init__(self, config: BotConfig) -> None:
+        intents = discord.Intents.none()
+        intents.guilds = True
+        intents.guild_messages = True
+        intents.message_content = True
+
+        super().__init__(
+            command_prefix="!",
+            intents=intents,
+            max_messages=None,  # Minimal RAM usage
+        )
+        self.config = config
+        self.tz = ZoneInfo(config.timezone)
+        self.store = YapStatsStore()
+        self._scheduler_task: Optional[asyncio.Task[None]] = None
+
+    async def setup_hook(self) -> None:
+        self._scheduler_task = asyncio.create_task(self._daily_announce_worker())
+
+    async def close(self) -> None:
+        if self._scheduler_task is not None and not self._scheduler_task.done():
+            self._scheduler_task.cancel()
+            try:
+                await self._scheduler_task
+            except asyncio.CancelledError:
+                pass
+        self.store.save()
+        await super().close()
+
+    async def on_ready(self) -> None:
+        logger.info("ბოტი გაშვებულია როგორც: %s (ID: %s)", self.user, self.user.id if self.user else "?")
+        logger.info(
+            "🏆 Top Yapper ყოველდღე გამოცხადდება %02d:%02d-ზე (%s).",
+            self.config.announce_hour,
+            self.config.announce_minute,
+            self.config.timezone,
+        )
+
+    async def on_message(self, message: discord.Message) -> None:
+        if (
+            message.author.bot
+            or message.webhook_id is not None
+            or message.guild is None
+            or (self.user is not None and message.author.id == self.user.id)
+        ):
+            return
+
+        # Process commands without counting them as yapping
+        ctx = await self.get_context(message)
+        if ctx.valid:
+            await self.invoke(ctx)
+            return
+
+        if message.author.id in self.config.ignore_user_ids:
+            return
+
+        msg_chars = compute_message_chars(message)
+        if msg_chars > 0:
+            self.store.record_message(
+                guild_id=message.guild.id,
+                user_id=message.author.id,
+                channel_id=message.channel.id,
+                chars=msg_chars,
+                username=message.author.display_name,
+            )
+
+        if contains_six_seven(message.content):
+            user_count, guild_total = self.store.record_six_seven(
+                guild_id=message.guild.id,
+                user_id=message.author.id,
+                channel_id=message.channel.id,
+            )
+            reply_text = random.choice(SIX_SEVEN_REPLIES).format(
+                user_count=user_count,
+                guild_total=guild_total,
+            )
+            try:
+                await message.reply(reply_text, mention_author=False)
+            except discord.HTTPException as exc:
+                logger.warning("6-7 პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
+
+    async def _daily_announce_worker(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            now = datetime.now(self.tz)
+            target = next_daily_run(now, self.config.announce_hour, self.config.announce_minute)
+            sleep_seconds = max(1.0, target.timestamp() - now.timestamp())
+            logger.info(
+                "⏰ შემდეგი Top Yapper გამოცხადება: %s (%s-ში)",
+                target.strftime("%Y-%m-%d %H:%M %Z"),
+                format_time_until(now, target),
+            )
+            await asyncio.sleep(sleep_seconds)
+
+            # Guard against waking a few milliseconds before target time
+            while not self.is_closed() and datetime.now(self.tz).timestamp() < target.timestamp():
+                await asyncio.sleep(0.5)
+
+            if self.is_closed():
+                break
+
+            try:
+                await self.announce_daily_top_yappers()
+            except Exception:
+                logger.exception("შეცდომა ყოველდღიური Top Yapper-ის გამოცხადებისას")
+
+    def _resolve_announce_channel(
+        self,
+        guild: discord.Guild,
+        winner_stats: UserYapStats,
+    ) -> Optional[discord.TextChannel | discord.Thread]:
+        candidate_ids = [
+            self.config.announce_channel_id,
+            self.store.last_channel.get(guild.id),
+            winner_stats.last_channel_id,
+        ]
+        for cid in candidate_ids:
+            if cid is None:
+                continue
+            ch = guild.get_channel_or_thread(cid)
+            if isinstance(ch, (discord.TextChannel, discord.Thread)):
+                return ch
+        if guild.system_channel is not None:
+            return guild.system_channel
+        return None
+
+    async def announce_daily_top_yappers(self, guild_filter_id: Optional[int] = None) -> Optional[str]:
+        now = datetime.now(self.tz)
+        date_label = current_round_date_label(now, self.config.announce_hour, self.config.announce_minute)
+
+        if guild_filter_id is not None:
+            yap_data, six_seven_data = self.store.pop_guild_daily(guild_filter_id)
+            snapshot = {guild_filter_id: yap_data}
+            six_seven_snapshot = {guild_filter_id: six_seven_data}
+        else:
+            snapshot, six_seven_snapshot = self.store.pop_all_daily()
+
+        last_summary: Optional[str] = None
+        guilds_archive: dict[str, dict] = {}
+        all_guild_ids = set(snapshot.keys()) | set(six_seven_snapshot.keys())
+
+        for guild_id in all_guild_ids:
+            users_map = snapshot.get(guild_id, {})
+            daily_67 = six_seven_snapshot.get(guild_id, {})
+            if not users_map and not daily_67:
+                continue
+
+            guild = self.get_guild(guild_id)
+            guild_name = guild.name if guild is not None else str(guild_id)
+
+            ranked = sorted(
+                (
+                    (uid, stats)
+                    for uid, stats in users_map.items()
+                    if stats.chars >= self.config.yap_min_chars
+                    and uid not in self.config.ignore_user_ids
+                ),
+                key=lambda item: (item[1].chars, item[1].longest_message),
+                reverse=True,
+            )
+
+            winner_id: Optional[int] = ranked[0][0] if ranked else None
+            leaderboard_archive = []
+            for rank_idx, (uid, stats) in enumerate(ranked, start=1):
+                username = stats.username
+                if not username and guild is not None:
+                    member = guild.get_member(uid)
+                    if member is not None:
+                        username = member.display_name
+                leaderboard_archive.append(
+                    {
+                        "rank": rank_idx,
+                        "user_id": str(uid),
+                        "username": username,
+                        "chars": stats.chars,
+                        "messages": stats.messages,
+                        "longest_message": stats.longest_message,
+                    }
+                )
+
+            guilds_archive[str(guild_id)] = {
+                "guild_name": guild_name,
+                "winner_user_id": str(winner_id) if winner_id is not None else None,
+                "yap_leaderboard": leaderboard_archive,
+                "six_seven": {
+                    "total": sum(daily_67.values()),
+                    "by_user": {str(uid): count for uid, count in sorted(daily_67.items(), key=lambda x: x[1], reverse=True)},
+                },
+            }
+
+            if guild is None or not ranked:
+                if guild is not None and not ranked:
+                    logger.info("[%s] დღეს არავის ჰქონდა მინიმუმ %d სიმბოლო.", guild.name, self.config.yap_min_chars)
+                continue
+
+            winner_id, winner_stats = ranked[0]
+            total_wins = self.store.increment_win(guild_id, winner_id)
+
+            logger.info(
+                "🏆 [%s] დღის Top Yapper: ID=%s (%d სიმბოლო, %d მესიჯი, მაქს=%d, სულ მოგებები=%d)",
+                guild.name,
+                winner_id,
+                winner_stats.chars,
+                winner_stats.messages,
+                winner_stats.longest_message,
+                total_wins,
+            )
+
+            lines = [
+                f"🏆🗣️ **დღის Top Yapper არის <@{winner_id}>!**",
+                f"დღეს ყველაზე გრძელი ტექსტები დაწერა — ჯამში **{winner_stats.chars}** სიმბოლო "
+                f"(**{winner_stats.messages}** მესიჯი, ყველაზე გრძელი: `{winner_stats.longest_message}` სიმბოლო).",
+                f"👑 სულ მოგებული დღეები: **{total_wins}**",
+            ]
+
+            if len(ranked) > 1:
+                lines.append("")
+                lines.append("📊 **დღის ტოპ 5:**")
+                for idx, (uid, stats) in enumerate(ranked[:5], start=1):
+                    prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
+                    lines.append(
+                        f"{prefix} <@{uid}> — **{stats.chars}** სიმბოლო "
+                        f"(მაქს. მესიჯი: `{stats.longest_message}`, მესიჯები: {stats.messages})"
+                    )
+
+            if daily_67:
+                top_67_uid, top_67_count = max(daily_67.items(), key=lambda item: item[1])
+                daily_67_total = sum(daily_67.values())
+                lines.append("")
+                lines.append(
+                    f"🤷‍♂️ **დღის 6-7 ლიდერი:** <@{top_67_uid}> (**{top_67_count}-ჯერ** | დღეს სულ: **{daily_67_total}-ჯერ**)"
+                )
+
+            lines.append("")
+            lines.append("🔄 დღის ლიდერბორდი განულდა — ახალი რაუნდი დაიწყო!")
+
+            last_summary = f"<@{winner_id}> ({winner_stats.chars} სიმბოლო)"
+
+            channel = self._resolve_announce_channel(guild, winner_stats)
+            if channel is None:
+                logger.warning("[%s] გამოცხადების არხი ვერ მოიძებნა — მიუთითე ANNOUNCE_CHANNEL_ID .env-ში.", guild.name)
+                continue
+
+            # Ping only the winner, not the rest of the leaderboard
+            allowed_mentions = discord.AllowedMentions(users=[discord.Object(id=winner_id)])
+            try:
+                await channel.send("\n".join(lines), allowed_mentions=allowed_mentions)
+            except discord.HTTPException as exc:
+                logger.warning("[%s] Top Yapper-ის გამოცხადება ვერ გაიგზავნა: %s", guild.name, exc)
+
+        self.store.save_daily_archive(
+            date_label=date_label,
+            archived_at=now.isoformat(timespec="seconds"),
+            guilds_archive=guilds_archive,
+        )
+
+        return last_summary
+
+
+def register_commands(bot: YapLeaderboardBot) -> None:
+    @bot.command(name="yapboard")
+    async def yapboard(ctx: commands.Context[YapLeaderboardBot]) -> None:
+        if ctx.guild is None:
+            return
+
+        now = datetime.now(bot.tz)
+        next_run = next_daily_run(now, bot.config.announce_hour, bot.config.announce_minute)
+        remaining = format_time_until(now, next_run)
+
+        guild_stats = bot.store.daily.get(ctx.guild.id, {})
+        if not guild_stats:
+            await ctx.send(
+                f"🤫 დღეს ჯერჯერობით არავინ yap-ავს.\n"
+                f"⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში)."
+            )
+            return
+
+        top = sorted(
+            guild_stats.items(),
+            key=lambda item: (item[1].chars, item[1].longest_message),
+            reverse=True,
+        )[:10]
+
+        lines = ["🗣️ **დღის Yap ლიდერბორდი (სიმბოლოების მიხედვით):**"]
+        for idx, (uid, stats) in enumerate(top, start=1):
+            prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
+            lines.append(
+                f"{prefix} <@{uid}> — **{stats.chars}** სიმბოლო "
+                f"(ყველაზე გრძელი მესიჯი: `{stats.longest_message}`, მესიჯები: {stats.messages})"
+            )
+        lines.append(
+            f"\n⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში)."
+        )
+        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.command(name="yapwins")
+    async def yapwins(ctx: commands.Context[YapLeaderboardBot]) -> None:
+        if ctx.guild is None:
+            return
+
+        guild_wins = bot.store.wins.get(ctx.guild.id, {})
+        if not guild_wins:
+            await ctx.send("👑 ჯერ არცერთი დღის Top Yapper არ გამოვლენილა.")
+            return
+
+        top = sorted(guild_wins.items(), key=lambda item: item[1], reverse=True)[:10]
+        lines = ["👑 **ყველა დროის Top Yapper ჩემპიონები:**"]
+        for idx, (uid, count) in enumerate(top, start=1):
+            prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
+            lines.append(f"{prefix} <@{uid}> — **{count}** მოგება")
+        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.command(name="67", aliases=["sixseven", "67board"])
+    async def six_seven_board(ctx: commands.Context[YapLeaderboardBot]) -> None:
+        if ctx.guild is None:
+            return
+
+        total_map = bot.store.six_seven_total.get(ctx.guild.id, {})
+        daily_map = bot.store.six_seven_daily.get(ctx.guild.id, {})
+        if not total_map:
+            await ctx.send("🤷‍♂️ ჯერ არავის გამოუყენებია **6-7** ამ სერვერზე.")
+            return
+
+        guild_total = sum(total_map.values())
+        guild_daily = sum(daily_map.values())
+        top = sorted(total_map.items(), key=lambda item: item[1], reverse=True)[:10]
+
+        lines = [
+            f"🤷‍♂️ **6-7 სტატისტიკა** (სულ სერვერზე: **{guild_total}-ჯერ** | დღეს: **{guild_daily}-ჯერ**):"
+        ]
+        for idx, (uid, count) in enumerate(top, start=1):
+            prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
+            today_count = daily_map.get(uid, 0)
+            today_suffix = f" *(დღეს: {today_count})*" if today_count > 0 else ""
+            lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ**{today_suffix}")
+        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.command(name="yapnow")
+    @commands.has_permissions(administrator=True)
+    async def yapnow(ctx: commands.Context[YapLeaderboardBot]) -> None:
+        if ctx.guild is None:
+            return
+        result = await bot.announce_daily_top_yappers(guild_filter_id=ctx.guild.id)
+        if result is None:
+            await ctx.send("ℹ️ დღეს ჯერ არავინ იყო ლიდერბორდში.")
+
+    @bot.command(name="yapreset")
+    @commands.has_permissions(administrator=True)
+    async def yapreset(ctx: commands.Context[YapLeaderboardBot]) -> None:
+        if ctx.guild is None:
+            return
+        bot.store.pop_guild_daily(ctx.guild.id)
+        await ctx.send("🔄 დღის ლიდერბორდი გასუფთავდა.")
+
+    @bot.event
+    async def on_command_error(ctx: commands.Context[YapLeaderboardBot], error: commands.CommandError) -> None:
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.MissingPermissions):
+            await ctx.send("🚫 ამ ბრძანებისთვის Administrator უფლებაა საჭირო.")
+            return
+        logger.error("ბრძანების შეცდომა (%s): %s", ctx.command, error)
+
+
+def main() -> None:
+    config = BotConfig.from_env()
+    bot = YapLeaderboardBot(config)
+    register_commands(bot)
+    try:
+        bot.run(config.token)
+    except discord.PrivilegedIntentsRequired:
+        logger.error(
+            "Discord Developer Portal -> Bot-ში ჩართე 'Message Content Intent', "
+            "რომ ბოტმა მესიჯების სიგრძე დაითვალოს!"
+        )
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
