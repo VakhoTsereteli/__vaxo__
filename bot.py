@@ -102,8 +102,8 @@ class BotConfig:
 
         return cls(
             token=token,
-            announce_hour=_parse_int_range(os.getenv("ANNOUNCE_HOUR"), default=00, min_value=0, max_value=23),
-            announce_minute=_parse_int_range(os.getenv("ANNOUNCE_MINUTE"), default=0, min_value=0, max_value=59),
+            announce_hour=_parse_int_range(os.getenv("ANNOUNCE_HOUR"), default=23, min_value=0, max_value=23),
+            announce_minute=_parse_int_range(os.getenv("ANNOUNCE_MINUTE"), default=59, min_value=0, max_value=59),
             timezone=tz_name,
             yap_min_chars=_parse_int_range(os.getenv("YAP_MIN_CHARS"), default=1, min_value=1, max_value=100_000),
             ignore_user_ids=_parse_id_set(ignore_raw),
@@ -152,9 +152,11 @@ def next_daily_run(now: datetime, hour: int, minute: int) -> datetime:
 
 
 def current_round_date_label(now: datetime, announce_hour: int, announce_minute: int) -> str:
-    """Returns YYYY-MM-DD for the day ending at `now` (e.g. 01:00 on Dec 15 -> 2026-12-14)."""
-    shifted = now - timedelta(hours=announce_hour, minutes=announce_minute, seconds=1)
-    return shifted.strftime("%Y-%m-%d")
+    """Returns YYYY-MM-DD for the day ending at `now`."""
+    if announce_hour < 12:
+        shifted = now - timedelta(hours=announce_hour, minutes=announce_minute, seconds=1)
+        return shifted.strftime("%Y-%m-%d")
+    return now.strftime("%Y-%m-%d")
 
 
 def format_time_until(now: datetime, target: datetime) -> str:
