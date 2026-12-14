@@ -139,6 +139,27 @@ class TimeoutPrizeToken:
         return now.timestamp() >= expiry.timestamp()
 
 
+@dataclass
+class SixSevenShieldToken:
+    user_id: int
+    used: bool = False
+    granted_for_date: str = ""
+    expires_at: str = ""
+
+    def is_expired(self, now: datetime) -> bool:
+        if not self.expires_at:
+            return False
+        try:
+            expiry = datetime.fromisoformat(self.expires_at)
+        except ValueError:
+            return False
+        return now.timestamp() >= expiry.timestamp()
+
+
+def is_admin_or_owner(guild: discord.Guild, member: discord.Member) -> bool:
+    return member.id == guild.owner_id or member.guild_permissions.administrator
+
+
 def can_timeout_member(guild: discord.Guild, member: discord.Member) -> tuple[bool, str]:
     me = guild.me
     if me is None:
@@ -230,6 +251,7 @@ class YapStatsStore:
         self.six_seven_total: dict[int, dict[int, int]] = {}
         self.six_seven_daily: dict[int, dict[int, int]] = {}
         self.timeout_tokens: dict[int, TimeoutPrizeToken] = {}
+        self.six_seven_shields: dict[int, SixSevenShieldToken] = {}
         self.load()
 
     def load(self) -> None:
@@ -275,6 +297,16 @@ class YapStatsStore:
                 for gid, t in raw.get("timeout_tokens", {}).items()
                 if isinstance(t, dict) and "user_id" in t
             }
+            self.six_seven_shields = {
+                int(gid): SixSevenShieldToken(
+                    user_id=int(s["user_id"]),
+                    used=bool(s.get("used", False)),
+                    granted_for_date=str(s.get("granted_for_date", "")),
+                    expires_at=str(s.get("expires_at", "")),
+                )
+                for gid, s in raw.get("six_seven_shields", {}).items()
+                if isinstance(s, dict) and "user_id" in s
+            }
         except Exception as exc:
             logger.warning("yap_stats.json-ის წაკითხვა ვერ მოხერხდა (%s) — იწყება სუფთა სტატისტიკით.", exc)
             self.daily = {}
@@ -283,6 +315,7 @@ class YapStatsStore:
             self.six_seven_total = {}
             self.six_seven_daily = {}
             self.timeout_tokens = {}
+            self.six_seven_shields = {}
 
     def save(self) -> None:
         payload = {
@@ -305,6 +338,9 @@ class YapStatsStore:
             },
             "timeout_tokens": {
                 str(gid): asdict(token) for gid, token in self.timeout_tokens.items()
+            },
+            "six_seven_shields": {
+                str(gid): asdict(shield) for gid, shield in self.six_seven_shields.items()
             },
         }
         tmp_path = self.path.with_suffix(".json.tmp")
@@ -414,6 +450,29 @@ class YapStatsStore:
             token.used = True
             self.save()
 
+    def grant_six_seven_shield(
+        self,
+        guild_id: int,
+        user_id: int,
+        date_label: str,
+        expires_at: datetime,
+    ) -> SixSevenShieldToken:
+        shield = SixSevenShieldToken(
+            user_id=user_id,
+            used=False,
+            granted_for_date=date_label,
+            expires_at=expires_at.isoformat(timespec="seconds"),
+        )
+        self.six_seven_shields[guild_id] = shield
+        self.save()
+        return shield
+
+    def mark_six_seven_shield_used(self, guild_id: int) -> None:
+        shield = self.six_seven_shields.get(guild_id)
+        if shield is not None:
+            shield.used = True
+            self.save()
+
 
 class YapLeaderboardBot(commands.Bot):
     def __init__(self, config: BotConfig) -> None:
@@ -473,15 +532,20 @@ class YapLeaderboardBot(commands.Bot):
         if message.author.id in self.config.ignore_user_ids:
             return
 
-        msg_chars = compute_message_chars(message)
-        if msg_chars > 0:
-            self.store.record_message(
-                guild_id=message.guild.id,
-                user_id=message.author.id,
-                channel_id=message.channel.id,
-                chars=msg_chars,
-                username=message.author.display_name,
-            )
+        author_is_admin = isinstance(message.author, discord.Member) and is_admin_or_owner(
+            message.guild, message.author
+        )
+
+        if not author_is_admin:
+            msg_chars = compute_message_chars(message)
+            if msg_chars > 0:
+                self.store.record_message(
+                    guild_id=message.guild.id,
+                    user_id=message.author.id,
+                    channel_id=message.channel.id,
+                    chars=msg_chars,
+                    username=message.author.display_name,
+                )
 
         if contains_six_seven(message.content):
             user_count, guild_total = self.store.record_six_seven(
@@ -522,6 +586,17 @@ class YapLeaderboardBot(commands.Bot):
                 await self.announce_daily_top_yappers()
             except Exception:
                 logger.exception("შეცდომა ყოველდღიური Top Yapper-ის გამოცხადებისას")
+
+    async def is_admin_or_owner_id(self, guild: discord.Guild, user_id: int) -> bool:
+        if user_id == guild.owner_id:
+            return True
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except (discord.NotFound, discord.HTTPException):
+                return False
+        return member.guild_permissions.administrator
 
     def _resolve_announce_channel(
         self,
@@ -567,7 +642,7 @@ class YapLeaderboardBot(commands.Bot):
             guild = self.get_guild(guild_id)
             guild_name = guild.name if guild is not None else str(guild_id)
 
-            ranked = sorted(
+            raw_ranked = sorted(
                 (
                     (uid, stats)
                     for uid, stats in users_map.items()
@@ -577,6 +652,13 @@ class YapLeaderboardBot(commands.Bot):
                 key=lambda item: (item[1].chars, item[1].longest_message),
                 reverse=True,
             )
+
+            ranked: list[tuple[int, UserYapStats]] = []
+            for uid, stats in raw_ranked:
+                if guild is not None and await self.is_admin_or_owner_id(guild, uid):
+                    logger.info("[%s] გამოტოვებულია Admin/Owner Top Yapper-დან: ID=%s", guild.name, uid)
+                    continue
+                ranked.append((uid, stats))
 
             winner_id: Optional[int] = ranked[0][0] if ranked else None
             leaderboard_archive = []
@@ -651,12 +733,39 @@ class YapLeaderboardBot(commands.Bot):
                         f"(მაქს. მესიჯი: `{stats.longest_message}`, მესიჯები: {stats.messages})"
                     )
 
-            if daily_67:
-                top_67_uid, top_67_count = max(daily_67.items(), key=lambda item: item[1])
-                daily_67_total = sum(daily_67.values())
+            top_67_uid: Optional[int] = None
+            top_67_count = 0
+            sorted_67 = sorted(
+                (
+                    (uid, count)
+                    for uid, count in daily_67.items()
+                    if uid not in self.config.ignore_user_ids and count > 0
+                ),
+                key=lambda item: item[1],
+                reverse=True,
+            )
+            daily_67_total = sum(count for _, count in sorted_67)
+            for uid, count in sorted_67:
+                if await self.is_admin_or_owner_id(guild, uid):
+                    logger.info("[%s] გამოტოვებულია Admin/Owner 6-7 ფარიდან: ID=%s", guild.name, uid)
+                    continue
+                top_67_uid = uid
+                top_67_count = count
+                break
+
+            if top_67_uid is not None:
+                self.store.grant_six_seven_shield(
+                    guild_id=guild_id,
+                    user_id=top_67_uid,
+                    date_label=date_label,
+                    expires_at=next_expiry,
+                )
                 lines.append("")
                 lines.append(
                     f"🤷‍♂️ **დღის 6-7 ლიდერი:** <@{top_67_uid}> (**{top_67_count}-ჯერ** | დღეს სულ: **{daily_67_total}-ჯერ**)"
+                )
+                lines.append(
+                    "🛡️ **6-7 პრიზი:** შემდეგ რაუნდამდე გაქვს **1x Uno Reverse ფარი** — თუ Top Yapper-მა `!timeout` დაგადო, უკან მას დაუბრუნდება! 🔄"
                 )
 
             lines.append("")
@@ -669,8 +778,11 @@ class YapLeaderboardBot(commands.Bot):
                 logger.warning("[%s] გამოცხადების არხი ვერ მოიძებნა — მიუთითე ANNOUNCE_CHANNEL_ID .env-ში.", guild.name)
                 continue
 
-            # Ping only the winner, not the rest of the leaderboard
-            allowed_mentions = discord.AllowedMentions(users=[discord.Object(id=winner_id)])
+            # Ping only the winners (Top Yapper and 6-7 Leader), not the rest of the leaderboard
+            ping_ids = {winner_id}
+            if top_67_uid is not None:
+                ping_ids.add(top_67_uid)
+            allowed_mentions = discord.AllowedMentions(users=[discord.Object(id=uid) for uid in ping_ids])
             try:
                 await channel.send("\n".join(lines), allowed_mentions=allowed_mentions)
             except discord.HTTPException as exc:
@@ -696,25 +808,39 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         remaining = format_time_until(now, next_run)
 
         guild_stats = bot.store.daily.get(ctx.guild.id, {})
+        prize_lines: list[str] = []
         token = bot.store.timeout_tokens.get(ctx.guild.id)
-        token_line = ""
         if token is not None and not token.is_expired(now):
             status_text = "გამოყენებულია ✅" if token.used else "აქტიურია 🔥"
-            token_line = f"\n🔨 დღის timeout უფლება: <@{token.user_id}> ({status_text})"
+            prize_lines.append(f"🔨 დღის timeout უფლება: <@{token.user_id}> ({status_text})")
+        shield = bot.store.six_seven_shields.get(ctx.guild.id)
+        if shield is not None and not shield.is_expired(now):
+            shield_status = "გამოყენებულია ✅" if shield.used else "აქტიურია 🛡️"
+            prize_lines.append(f"🔄 6-7 Uno Reverse ფარი: <@{shield.user_id}> ({shield_status})")
+        token_line = ("\n" + "\n".join(prize_lines)) if prize_lines else ""
 
-        if not guild_stats:
+        sorted_stats = sorted(
+            guild_stats.items(),
+            key=lambda item: (item[1].chars, item[1].longest_message),
+            reverse=True,
+        )
+        top: list[tuple[int, UserYapStats]] = []
+        for uid, stats in sorted_stats:
+            if uid in bot.config.ignore_user_ids:
+                continue
+            if await bot.is_admin_or_owner_id(ctx.guild, uid):
+                continue
+            top.append((uid, stats))
+            if len(top) >= 10:
+                break
+
+        if not top:
             await ctx.send(
                 f"🤫 დღეს ჯერჯერობით არავინ yap-ავს.\n"
                 f"⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-
-        top = sorted(
-            guild_stats.items(),
-            key=lambda item: (item[1].chars, item[1].longest_message),
-            reverse=True,
-        )[:10]
 
         lines = ["🗣️ **დღის Yap ლიდერბორდი (სიმბოლოების მიხედვით):**"]
         for idx, (uid, stats) in enumerate(top, start=1):
@@ -768,6 +894,12 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             today_count = daily_map.get(uid, 0)
             today_suffix = f" *(დღეს: {today_count})*" if today_count > 0 else ""
             lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ**{today_suffix}")
+
+        shield = bot.store.six_seven_shields.get(ctx.guild.id)
+        if shield is not None and not shield.is_expired(datetime.now(bot.tz)):
+            shield_status = "გამოყენებულია ✅" if shield.used else "აქტიურია 🛡️"
+            lines.append(f"\n🔄 6-7 Uno Reverse ფარი: <@{shield.user_id}> ({shield_status})")
+
         await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
     @bot.command(name="timeout", aliases=["to"])
@@ -823,6 +955,56 @@ def register_commands(bot: YapLeaderboardBot) -> None:
 
             if member.is_timed_out():
                 await ctx.send(f"ℹ️ {member.mention} უკვე timeout-ზეა (უფლება არ დახარჯულა).", allowed_mentions=discord.AllowedMentions.none())
+                return
+
+            # Check if target holds an active 6-7 Uno Reverse Shield!
+            shield = bot.store.six_seven_shields.get(ctx.guild.id)
+            if (
+                shield is not None
+                and not shield.is_expired(now)
+                and not shield.used
+                and shield.user_id == member.id
+            ):
+                bot.store.mark_six_seven_shield_used(ctx.guild.id)
+                bot.store.mark_timeout_token_used(ctx.guild.id)
+
+                reflected = False
+                reflect_err = ""
+                if isinstance(ctx.author, discord.Member):
+                    can_reflect, reflect_err = can_timeout_member(ctx.guild, ctx.author)
+                    if can_reflect:
+                        try:
+                            await ctx.author.timeout(
+                                timedelta(minutes=minutes),
+                                reason=f"6-7 Uno Reverse Shield ({member})",
+                            )
+                            reflected = True
+                        except discord.Forbidden:
+                            reflect_err = "Discord-მა დაბლოკა timeout (როლების იერარქია/უფლება)."
+                        except discord.HTTPException as exc:
+                            logger.error("HTTP შეცდომა Uno Reverse timeout-ის დროს: %s", exc)
+                            reflect_err = "Discord API შეცდომა."
+
+                logger.info(
+                    "🔄 [%s] 6-7 Uno Reverse! %s-ს ფარმა აისხლიტა %s-ს %d წთ timeout (reflected=%s)",
+                    ctx.guild.name,
+                    member,
+                    ctx.author,
+                    minutes,
+                    reflected,
+                )
+                if reflected:
+                    await ctx.send(
+                        f"🔄🛡️ **6-7 UNO REVERSE!**\n"
+                        f"{ctx.author.mention}-მ სცადა {member.mention}-ზე timeout-ის დადება, მაგრამ **6-7 ფარმა** აისხლიტა!\n"
+                        f"🔨 **{minutes} წუთიანი timeout** უკან დაუბრუნდა {ctx.author.mention}-ს! 😂🔇"
+                    )
+                else:
+                    await ctx.send(
+                        f"🔄🛡️ **6-7 UNO REVERSE!**\n"
+                        f"{member.mention}-ს **6-7 ფარმა** დაბლოკა {ctx.author.mention}-ს timeout!\n"
+                        f"*(უკან დაგიბრუნებდი {minutes} წუთით, მაგრამ {reflect_err} — სამაგიეროდ შენი timeout უფლება მაინც დაიწვა 😂)*"
+                    )
                 return
 
             ok, err_reason = can_timeout_member(ctx.guild, member)
