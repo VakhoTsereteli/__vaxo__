@@ -51,6 +51,7 @@ def make_message(author: MagicMock, guild: MagicMock, channel: MagicMock, conten
     msg.content = content
     msg.webhook_id = webhook_id
     msg.reply = AsyncMock()
+    msg.add_reaction = AsyncMock()
     return msg
 
 
@@ -203,6 +204,7 @@ class TestBotEndToEnd(unittest.IsolatedAsyncioTestCase):
             timezone="Asia/Tbilisi",
             yap_min_chars=1,
             ignore_user_ids=set(),
+            six_seven_hater_ids={382832082851725312},
             announce_channel_id=None,
         )
         b = bot_mod.YapLeaderboardBot(cfg)
@@ -393,6 +395,28 @@ class TestBotEndToEnd(unittest.IsolatedAsyncioTestCase):
             board_all = ctx.send.call_args.args[0]
             self.assertIn("🥇 <@101> — **3-ჯერ**", board_all)
             self.assertIn("🥈 <@102> — **1-ჯერ**", board_all)
+
+    async def test_six_seven_hater_gets_grandiose_reply_and_reactions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b, guild, chan, _ = self._build_env(td)
+            hater = make_member(382832082851725312, role_pos=3, display_name="Hater")
+            normal = make_member(101, role_pos=3, display_name="Normal")
+
+            m_normal = make_message(normal, guild, chan, "67")
+            await b.on_message(m_normal)
+            m_normal.reply.assert_awaited_once()
+            self.assertFalse(m_normal.reply.call_args.kwargs.get("mention_author"))
+            m_normal.add_reaction.assert_not_awaited()
+
+            m_hater = make_message(hater, guild, chan, "ექვსი შვიდი")
+            await b.on_message(m_hater)
+            m_hater.reply.assert_awaited_once()
+            reply_text = m_hater.reply.call_args.args[0]
+            self.assertTrue(reply_text.startswith("# "))
+            self.assertIn("<@382832082851725312>", reply_text)
+            self.assertTrue(m_hater.reply.call_args.kwargs.get("mention_author"))
+            self.assertEqual(m_hater.add_reaction.await_count, len(bot_mod.SIX_SEVEN_HATER_REACTIONS))
+            self.assertEqual(b.store.six_seven_daily[1][382832082851725312], 1)
 
 
 if __name__ == "__main__":

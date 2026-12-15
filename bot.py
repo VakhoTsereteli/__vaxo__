@@ -48,6 +48,28 @@ SIX_SEVEN_REPLIES = (
     "🏀 **Six-Seven!** LaMelo ამაყობს შენით (დღეს: **{user_daily}-ჯერ** | სულ: {user_total})",
 )
 
+DEFAULT_SIX_SEVEN_HATER_IDS = frozenset({382832082851725312})
+
+SIX_SEVEN_HATER_REPLIES = (
+    "# 🚨🚨🚨 სასწრაფო განგაში! ისტორიული მომენტი! 🚨🚨🚨\n"
+    "## 📸 {mention}-მ, ვინც 6-7-ს ვერ იტანს, თვითონ დაწერა **SIX-SEVEN**!! 💀🎺🎉\n\n"
+    "🙌 **დაიჭირეთ, დაასქრინეთ, არქივში შეინახეთ!**\n"
+    "🏀 LaMelo Ball ფეხზე ადგა და ტაშს უკრავს! 👏\n"
+    "📊 ჩავარდნების მთვლელი — დღეს: **{user_daily}-ჯერ** | სულ ისტორიაში: **{user_total}-ჯერ** *(სერვერზე დღეს: {guild_daily})*",
+    "# 🎺🔥 BREAKING NEWS: მოღალატე გამოვლინდა! 🔥🎺\n"
+    "## 😱 {mention} „ვერ ვიტან 6-7-ს“ → და მაინც დაწერა **6-7**!! 🤷‍♂️🎆\n\n"
+    "📸 **ყველამ დაასქრინეთ სანამ წაშლის!**\n"
+    "🏆 ოფიციალურად მიღებულია **6-7 Brainrot კლუბში** 👑\n"
+    "📊 დღეს: **{user_daily}-ჯერ** | სულ ისტორიაში: **{user_total}-ჯერ** *(სერვერზე დღეს: {guild_daily})*",
+    "# 🎆🚨 კედელზე გასაკრავი მომენტი! 🚨🎆\n"
+    "## 💀 {mention}-მ თავისივე პრინციპებს უღალატა და დაწერა **SIXXX-SEVEEEN**!! 🗣️🔥\n\n"
+    "🚨 **სერვერზე საგანგებო მდგომარეობა გამოცხადდა!**\n"
+    "🎉 სიძულვილიდან სიყვარულამდე ერთი `6-7` ყოფილა 😂\n"
+    "📊 დღეს: **{user_daily}-ჯერ** | სულ ისტორიაში: **{user_total}-ჯერ** *(სერვერზე დღეს: {guild_daily})*",
+)
+
+SIX_SEVEN_HATER_REACTIONS = ("🚨", "📸", "6️⃣", "7️⃣")
+
 MAX_PRIZE_TIMEOUT_MINUTES = 10
 
 MEDALS = ("🥇", "🥈", "🥉")
@@ -92,6 +114,7 @@ class BotConfig:
     timezone: str
     yap_min_chars: int
     ignore_user_ids: set[int]
+    six_seven_hater_ids: set[int]
     announce_channel_id: Optional[int]
 
     @classmethod
@@ -106,6 +129,12 @@ class BotConfig:
         ZoneInfo(tz_name)
 
         ignore_raw = os.getenv("IGNORE_USER_IDS") or os.getenv("IMMUNE_USER_IDS")
+        haters_raw = os.getenv("SIX_SEVEN_HATER_IDS")
+        hater_ids = (
+            _parse_id_set(haters_raw)
+            if (haters_raw is not None and haters_raw.strip())
+            else set(DEFAULT_SIX_SEVEN_HATER_IDS)
+        )
 
         return cls(
             token=token,
@@ -114,6 +143,7 @@ class BotConfig:
             timezone=tz_name,
             yap_min_chars=_parse_int_range(os.getenv("YAP_MIN_CHARS"), default=1, min_value=1, max_value=100_000),
             ignore_user_ids=_parse_id_set(ignore_raw),
+            six_seven_hater_ids=hater_ids,
             announce_channel_id=_parse_optional_int(os.getenv("ANNOUNCE_CHANNEL_ID")),
         )
 
@@ -573,13 +603,27 @@ class YapLeaderboardBot(commands.Bot):
                 user_id=message.author.id,
                 channel_id=message.channel.id,
             )
-            reply_text = random.choice(SIX_SEVEN_REPLIES).format(
-                user_daily=user_daily,
-                guild_daily=guild_daily,
-                user_total=user_total,
-            )
+            is_hater = message.author.id in self.config.six_seven_hater_ids
+            if is_hater:
+                reply_text = random.choice(SIX_SEVEN_HATER_REPLIES).format(
+                    mention=message.author.mention,
+                    user_daily=user_daily,
+                    guild_daily=guild_daily,
+                    user_total=user_total,
+                )
+                for emoji in SIX_SEVEN_HATER_REACTIONS:
+                    try:
+                        await message.add_reaction(emoji)
+                    except discord.HTTPException:
+                        break
+            else:
+                reply_text = random.choice(SIX_SEVEN_REPLIES).format(
+                    user_daily=user_daily,
+                    guild_daily=guild_daily,
+                    user_total=user_total,
+                )
             try:
-                await message.reply(reply_text, mention_author=False)
+                await message.reply(reply_text, mention_author=is_hater)
             except discord.HTTPException as exc:
                 logger.warning("6-7 პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
 
