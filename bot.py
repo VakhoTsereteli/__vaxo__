@@ -20,10 +20,15 @@ BASE_DIR = Path(__file__).resolve().parent
 STATS_FILE = BASE_DIR / "yap_stats.json"
 HISTORY_DIR = BASE_DIR / "stats_history"
 
-URL_RE = re.compile(r"https?://\S+")
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(<?(?:https?://|www\.)[^)\s]+>?\)", re.IGNORECASE)
+URL_RE = re.compile(r"<?(?:https?://|www\.)\S+>?", re.IGNORECASE)
 CUSTOM_EMOJI_RE = re.compile(r"<a?:\w+:\d+>")
 MENTION_RE = re.compile(r"<(?:@!?|@&|#)\d+>")
 TIMESTAMP_RE = re.compile(r"<t:\d+(?::[tTdDfFR])?>")
+EMOJI_MOD_RE = re.compile(r"[\ufe0e\ufe0f\u20e3\U0001f3fb-\U0001f3ff]")
+ZWJ_SEQ_RE = re.compile(r"(?:.\u200d)+.")
+FLAG_RE = re.compile(r"[\U0001f1e6-\U0001f1ff]{2}")
+WHITESPACE_RE = re.compile(r"\s+")
 
 _SIX_PART = r"(?:6|s+i+(?:x+|q+s+|k+s+)|ს+ი+(?:ქ+|კ+)ს+|ე+ქ+ვ+ს+ი*|e+(?:q|k)+v+s+i*)"
 _SEVEN_PART = r"(?:7|s+e+v+e+n+|ს+ე+ვ+ე+ნ+ი*|შ+ვ+ი+დ+ი*|sh+v+i+d+i*)"
@@ -38,9 +43,9 @@ SIX_SEVEN_RE = re.compile(
 )
 
 SIX_SEVEN_REPLIES = (
-    "🤷‍♂️ **SIXXX-SEVEEEN!** (უკვე **{user_count}-ჯერ** | სერვერზე სულ: **{guild_total}**)",
-    "🙌 **6-7!!** ({user_count}-ეჯერ | სერვერზე სულ: **{guild_total}**)",
-    "🏀 **Six-Seven!** LaMelo ამაყობს შენით ({user_count}-ეჯერ | სერვერზე სულ: **{guild_total}**)",
+    "🤷‍♂️ **SIXXX-SEVEEEN!** (დღეს: **{user_daily}-ჯერ** | სერვერზე დღეს: **{guild_daily}**)",
+    "🙌 **6-7!!** (დღეს {user_daily}-ეჯერ | სერვერზე დღეს: **{guild_daily}**)",
+    "🏀 **Six-Seven!** LaMelo ამაყობს შენით (დღეს: **{user_daily}-ჯერ** | სულ: {user_total})",
 )
 
 MAX_PRIZE_TIMEOUT_MINUTES = 10
@@ -193,19 +198,29 @@ def parse_timeout_args(raw_args: str) -> tuple[int, str]:
 
 
 def _strip_discord_noise(content: str) -> str:
-    text = URL_RE.sub(" ", content)
+    text = MD_LINK_RE.sub(r"\1", content)
+    text = URL_RE.sub(" ", text)
     text = TIMESTAMP_RE.sub(" ", text)
     text = CUSTOM_EMOJI_RE.sub(" ", text)
     text = MENTION_RE.sub(" ", text)
     return text
 
 
-def compute_message_chars(message: discord.Message) -> int:
-    text = URL_RE.sub("", message.content)
-    text = TIMESTAMP_RE.sub("", text)
+def count_text_chars(content: str) -> int:
+    text = MD_LINK_RE.sub(r"\1", content)
+    text = URL_RE.sub(" ", text)
+    text = TIMESTAMP_RE.sub(" ", text)
     text = CUSTOM_EMOJI_RE.sub("x", text)
-    text = MENTION_RE.sub("", text)
-    return len(text.strip())
+    text = MENTION_RE.sub(" ", text)
+    text = EMOJI_MOD_RE.sub("", text)
+    text = ZWJ_SEQ_RE.sub("x", text)
+    text = FLAG_RE.sub("x", text)
+    text = WHITESPACE_RE.sub(" ", text).strip()
+    return len(text)
+
+
+def compute_message_chars(message: discord.Message) -> int:
+    return count_text_chars(message.content)
 
 
 def contains_six_seven(content: str) -> bool:
@@ -395,8 +410,8 @@ class YapStatsStore:
         self.last_channel[guild_id] = channel_id
         self.save()
 
-    def record_six_seven(self, guild_id: int, user_id: int, channel_id: int) -> tuple[int, int]:
-        """Records a 6-7 use and returns (user_total_count, guild_total_count)."""
+    def record_six_seven(self, guild_id: int, user_id: int, channel_id: int) -> tuple[int, int, int, int]:
+        """Records a 6-7 use and returns (user_daily, guild_daily, user_total, guild_total)."""
         guild_total_map = self.six_seven_total.setdefault(guild_id, {})
         guild_total_map[user_id] = guild_total_map.get(user_id, 0) + 1
 
@@ -405,7 +420,12 @@ class YapStatsStore:
 
         self.last_channel[guild_id] = channel_id
         self.save()
-        return guild_total_map[user_id], sum(guild_total_map.values())
+        return (
+            guild_daily_map[user_id],
+            sum(guild_daily_map.values()),
+            guild_total_map[user_id],
+            sum(guild_total_map.values()),
+        )
 
     def pop_guild_daily(self, guild_id: int) -> tuple[dict[int, UserYapStats], dict[int, int]]:
         yap_data = self.daily.pop(guild_id, {})
@@ -548,14 +568,15 @@ class YapLeaderboardBot(commands.Bot):
                 )
 
         if contains_six_seven(message.content):
-            user_count, guild_total = self.store.record_six_seven(
+            user_daily, guild_daily, user_total, _ = self.store.record_six_seven(
                 guild_id=message.guild.id,
                 user_id=message.author.id,
                 channel_id=message.channel.id,
             )
             reply_text = random.choice(SIX_SEVEN_REPLIES).format(
-                user_count=user_count,
-                guild_total=guild_total,
+                user_daily=user_daily,
+                guild_daily=guild_daily,
+                user_total=user_total,
             )
             try:
                 await message.reply(reply_text, mention_author=False)
@@ -876,30 +897,69 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         if ctx.guild is None:
             return
 
-        total_map = bot.store.six_seven_total.get(ctx.guild.id, {})
+        now = datetime.now(bot.tz)
+        next_run = next_daily_run(now, bot.config.announce_hour, bot.config.announce_minute)
+        remaining = format_time_until(now, next_run)
+
         daily_map = bot.store.six_seven_daily.get(ctx.guild.id, {})
+        total_map = bot.store.six_seven_total.get(ctx.guild.id, {})
+
+        shield = bot.store.six_seven_shields.get(ctx.guild.id)
+        shield_line = ""
+        if shield is not None and not shield.is_expired(now):
+            shield_status = "გამოყენებულია ✅" if shield.used else "აქტიურია 🛡️"
+            shield_line = f"\n🔄 6-7 Uno Reverse ფარი: <@{shield.user_id}> ({shield_status})"
+
+        sorted_daily = sorted(daily_map.items(), key=lambda item: item[1], reverse=True)
+        eligible: list[tuple[int, int]] = []
+        for uid, count in sorted_daily:
+            if uid in bot.config.ignore_user_ids or count <= 0:
+                continue
+            if await bot.is_admin_or_owner_id(ctx.guild, uid):
+                continue
+            eligible.append((uid, count))
+
+        top = eligible[:10]
+        guild_daily = sum(count for _, count in eligible)
+        guild_total = sum(total_map.values())
+
+        if not top:
+            total_note = f" *(სულ ისტორიაში: {guild_total}-ჯერ — ნახე `!67all`)*" if guild_total > 0 else ""
+            await ctx.send(
+                f"🤷‍♂️ დღეს ჯერ არავის გამოუყენებია **6-7**.{total_note}\n"
+                f"⏰ დღის 6-7 ლიდერი გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{shield_line}",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        lines = [
+            f"🤷‍♂️ **დღის 6-7 ლიდერბორდი** (დღეს: **{guild_daily}-ჯერ** | სულ ისტორიაში: **{guild_total}-ჯერ**):"
+        ]
+        for idx, (uid, count) in enumerate(top, start=1):
+            prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
+            user_all = total_map.get(uid, count)
+            lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ** *(სულ: {user_all})*")
+        lines.append(
+            f"\n⏰ დღის 6-7 ლიდერი გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{shield_line}"
+        )
+        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.command(name="67all")
+    async def six_seven_all(ctx: commands.Context[YapLeaderboardBot]) -> None:
+        if ctx.guild is None:
+            return
+
+        total_map = bot.store.six_seven_total.get(ctx.guild.id, {})
         if not total_map:
             await ctx.send("🤷‍♂️ ჯერ არავის გამოუყენებია **6-7** ამ სერვერზე.")
             return
 
         guild_total = sum(total_map.values())
-        guild_daily = sum(daily_map.values())
         top = sorted(total_map.items(), key=lambda item: item[1], reverse=True)[:10]
-
-        lines = [
-            f"🤷‍♂️ **6-7 სტატისტიკა** (სულ სერვერზე: **{guild_total}-ჯერ** | დღეს: **{guild_daily}-ჯერ**):"
-        ]
+        lines = [f"🏆 **6-7 ყველა დროის სტატისტიკა** (სულ სერვერზე: **{guild_total}-ჯერ**):"]
         for idx, (uid, count) in enumerate(top, start=1):
             prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
-            today_count = daily_map.get(uid, 0)
-            today_suffix = f" *(დღეს: {today_count})*" if today_count > 0 else ""
-            lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ**{today_suffix}")
-
-        shield = bot.store.six_seven_shields.get(ctx.guild.id)
-        if shield is not None and not shield.is_expired(datetime.now(bot.tz)):
-            shield_status = "გამოყენებულია ✅" if shield.used else "აქტიურია 🛡️"
-            lines.append(f"\n🔄 6-7 Uno Reverse ფარი: <@{shield.user_id}> ({shield_status})")
-
+            lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ**")
         await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
     @bot.command(name="timeout", aliases=["to"])

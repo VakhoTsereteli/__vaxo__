@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
+
+import discord
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import bot as bot_mod
+
+
+def make_member(
+    user_id: int,
+    role_pos: int = 3,
+    is_admin: bool = False,
+    is_bot: bool = False,
+    timed_out: bool = False,
+    display_name: str | None = None,
+) -> MagicMock:
+    member = MagicMock(spec=discord.Member)
+    member.id = user_id
+    member.bot = is_bot
+    member.display_name = display_name or f"User{user_id}"
+    member.mention = f"<@{user_id}>"
+    member.top_role = MagicMock()
+    member.top_role.position = role_pos
+    member.top_role.__gt__ = lambda self, other: role_pos > other.position
+    member.top_role.__le__ = lambda self, other: role_pos <= other.position
+    member.guild_permissions = MagicMock()
+    member.guild_permissions.administrator = is_admin
+    member.guild_permissions.moderate_members = is_admin
+    member.is_timed_out = MagicMock(return_value=timed_out)
+    member.timeout = AsyncMock()
+    return member
+
+
+def make_message(author: MagicMock, guild: MagicMock, channel: MagicMock, content: str, webhook_id=None) -> MagicMock:
+    msg = MagicMock(spec=discord.Message)
+    msg.author = author
+    msg.guild = guild
+    msg.channel = channel
+    msg.content = content
+    msg.webhook_id = webhook_id
+    msg.reply = AsyncMock()
+    return msg
+
+
+class TestCharCounting(unittest.TestCase):
+    def test_plain_georgian_and_english(self) -> None:
+        self.assertEqual(bot_mod.count_text_chars("გამარჯობა"), 9)
+        self.assertEqual(bot_mod.count_text_chars("გამარჯობა ბრო"), 13)
+        self.assertEqual(bot_mod.count_text_chars("hello world"), 11)
+        self.assertEqual(bot_mod.count_text_chars(""), 0)
+        self.assertEqual(bot_mod.count_text_chars("     \n\t   "), 0)
+
+    def test_long_message_has_no_artificial_cap(self) -> None:
+        self.assertEqual(bot_mod.count_text_chars("ა" * 1500), 1500)
+
+    def test_whitespace_and_newlines_collapsed(self) -> None:
+        self.assertEqual(bot_mod.count_text_chars("  გამარჯობა     ბრო  "), 13)
+        self.assertEqual(bot_mod.count_text_chars("ა\n\n\n\n   ბ"), 3)
+
+    def test_urls_stripped_cleanly(self) -> None:
+        self.assertEqual(bot_mod.count_text_chars("https://example.com/very/long/url?a=1&b=2"), 0)
+        self.assertEqual(bot_mod.count_text_chars("<https://example.com/suppressed>"), 0)
+        self.assertEqual(bot_mod.count_text_chars("www.youtube.com/watch?v=dQw4w9WgXcQ"), 0)
+        self.assertEqual(bot_mod.count_text_chars("ნახე https://example.com ეს"), 7)  # "ნახე ეს"
+        self.assertEqual(bot_mod.count_text_chars("ნახე [ვიდეო](https://youtu.be/12345)"), 10)  # "ნახე ვიდეო"
+
+    def test_mentions_and_timestamps_stripped_without_double_spaces(self) -> None:
+        self.assertEqual(bot_mod.count_text_chars("<@123456789012345678>"), 0)
+        self.assertEqual(bot_mod.count_text_chars("<@!123456789012345678>"), 0)
+        self.assertEqual(bot_mod.count_text_chars("<@&123456789012345678>"), 0)
+        self.assertEqual(bot_mod.count_text_chars("<#123456789012345678>"), 0)
+        self.assertEqual(bot_mod.count_text_chars("<t:1767000000:R>"), 0)
+        self.assertEqual(bot_mod.count_text_chars("hi <@123456789012345678> bro"), 6)  # "hi bro"
+
+    def test_custom_and_compound_unicode_emojis_count_as_one(self) -> None:
+        self.assertEqual(bot_mod.count_text_chars("<:pepe:123456789012345678>"), 1)
+        self.assertEqual(bot_mod.count_text_chars("<a:dance:123456789012345678>"), 1)
+        self.assertEqual(bot_mod.count_text_chars("hi <:pepe:123456> bro"), 8)  # "hi x bro"
+        self.assertEqual(bot_mod.count_text_chars("🤷‍♂️"), 1)
+        self.assertEqual(bot_mod.count_text_chars("👨‍👩‍👧‍👦"), 1)
+        self.assertEqual(bot_mod.count_text_chars("👍🏽"), 1)
+        self.assertEqual(bot_mod.count_text_chars("🇬🇪"), 1)
+        self.assertEqual(bot_mod.count_text_chars("6️⃣"), 1)
+        self.assertEqual(bot_mod.count_text_chars("😂"), 1)
+
+
+class TestSixSevenDetection(unittest.TestCase):
+    def test_positive_matches(self) -> None:
+        positives = [
+            "67",
+            "6-7",
+            "6 7",
+            "6/7",
+            "6.7",
+            "6'7",
+            "6:7",
+            "bro 67!!",
+            "six seven",
+            "Six-Seven",
+            "SIXSEVEN",
+            "siiiiix seveeeeen",
+            "sixty seven",
+            "sixty-seven",
+            "6 seven",
+            "six 7",
+            "ექვსი შვიდი",
+            "ექვსი-შვიდი",
+            "ექვსიშვიდი",
+            "ექვს შვიდი",
+            "ექვსი 7",
+            "6 შვიდი",
+            "სამოცდაშვიდი",
+            "სიქს სევენ",
+            "სიქს-სევენ",
+            "სიქსსევენ",
+            "სიიქს სევეეენ",
+            "eqvsi shvidi",
+            "ekvsi-shvidi",
+            "samocdashvidi",
+            "siqs seven",
+        ]
+        for text in positives:
+            with self.subTest(text=text):
+                self.assertTrue(bot_mod.contains_six_seven(text))
+
+    def test_negative_matches(self) -> None:
+        negatives = [
+            "",
+            "hello world",
+            "167",
+            "670",
+            "2067",
+            "6789",
+            "https://example.com/video/67-test",
+            "www.example.com/67",
+            "<https://example.com/67>",
+            "<@590111547343506700>",
+            "<:pepe:123456789067>",
+            "<t:1767000000:R>",
+            "6 and 7",
+            "six",
+            "seven",
+            "ექვსი",
+            "შვიდი",
+            "var_67",
+            "a67b",
+        ]
+        for text in negatives:
+            with self.subTest(text=text):
+                self.assertFalse(bot_mod.contains_six_seven(text))
+
+
+class TestSchedulingAndHelpers(unittest.TestCase):
+    def test_next_daily_run_2359(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        before = datetime(2026, 12, 14, 20, 30, tzinfo=tz)
+        nxt = bot_mod.next_daily_run(before, 23, 59)
+        self.assertEqual((nxt.year, nxt.month, nxt.day, nxt.hour, nxt.minute), (2026, 12, 14, 23, 59))
+
+        exact = datetime(2026, 12, 14, 23, 59, tzinfo=tz)
+        nxt2 = bot_mod.next_daily_run(exact, 23, 59)
+        self.assertEqual((nxt2.year, nxt2.month, nxt2.day, nxt2.hour, nxt2.minute), (2026, 12, 15, 23, 59))
+
+    def test_round_date_label(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        self.assertEqual(
+            bot_mod.current_round_date_label(datetime(2026, 12, 14, 23, 59, 0, tzinfo=tz), 23, 59),
+            "2026-12-14",
+        )
+        self.assertEqual(
+            bot_mod.current_round_date_label(datetime(2026, 12, 15, 1, 0, 0, tzinfo=tz), 1, 0),
+            "2026-12-14",
+        )
+
+    def test_parse_timeout_args(self) -> None:
+        self.assertEqual(bot_mod.parse_timeout_args(""), (10, ""))
+        self.assertEqual(bot_mod.parse_timeout_args("5"), (5, ""))
+        self.assertEqual(bot_mod.parse_timeout_args("7m ჩუმად"), (7, "ჩუმად"))
+        self.assertEqual(bot_mod.parse_timeout_args("3წთ საკმარისია"), (3, "საკმარისია"))
+        self.assertEqual(bot_mod.parse_timeout_args("მხოლოდ მიზეზი"), (10, "მხოლოდ მიზეზი"))
+        self.assertEqual(bot_mod.parse_timeout_args("15"), (15, ""))
+
+
+class TestBotEndToEnd(unittest.IsolatedAsyncioTestCase):
+    def _build_env(self, td: str):
+        td_path = Path(td)
+        cfg = bot_mod.BotConfig(
+            token="dummy",
+            announce_hour=23,
+            announce_minute=59,
+            timezone="Asia/Tbilisi",
+            yap_min_chars=1,
+            ignore_user_ids=set(),
+            announce_channel_id=None,
+        )
+        b = bot_mod.YapLeaderboardBot(cfg)
+        b.store = bot_mod.YapStatsStore(
+            path=td_path / "yap_stats.json",
+            history_dir=td_path / "stats_history",
+        )
+        bot_mod.register_commands(b)
+        b.get_context = AsyncMock(return_value=MagicMock(valid=False))
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 1
+        guild.name = "სამეგობრო"
+        guild.owner_id = 500
+        guild.system_channel = None
+        me = make_member(999, role_pos=10)
+        me.guild_permissions.moderate_members = True
+        guild.me = me
+
+        chan = MagicMock(spec=discord.TextChannel)
+        chan.id = 777
+        chan.send = AsyncMock()
+        guild.get_channel_or_thread = lambda cid: chan if cid == 777 else None
+        b.get_guild = lambda gid: guild if gid == 1 else None
+        return b, guild, chan, td_path
+
+    async def test_cumulative_char_accumulation_and_longest_message(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b, guild, chan, _ = self._build_env(td)
+            u1 = make_member(101, display_name="გიო")
+            guild.get_member = lambda uid: u1 if uid == 101 else None
+
+            await b.on_message(make_message(u1, guild, chan, "გამარჯობა"))  # 9
+            await b.on_message(make_message(u1, guild, chan, "https://example.com/longlink"))  # 0 (ignored)
+            await b.on_message(make_message(u1, guild, chan, "hi <@999> bro"))  # 6
+            await b.on_message(make_message(u1, guild, chan, "🤷‍♂️🤷‍♂️"))  # 2
+            await b.on_message(make_message(u1, guild, chan, "ა" * 40))  # 40
+
+            stats = b.store.daily[1][101]
+            self.assertEqual(stats.chars, 9 + 6 + 2 + 40)
+            self.assertEqual(stats.messages, 4)
+            self.assertEqual(stats.longest_message, 40)
+            self.assertEqual(stats.username, "გიო")
+
+    async def test_bots_webhooks_and_admins_skipped_from_yap_and_prizes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b, guild, chan, _ = self._build_env(td)
+            bot_user = make_member(888, is_bot=True)
+            owner = make_member(500, role_pos=10, is_admin=False)
+            admin = make_member(501, role_pos=8, is_admin=True)
+            friend1 = make_member(101, role_pos=3)
+            friend2 = make_member(102, role_pos=3)
+            members = {500: owner, 501: admin, 101: friend1, 102: friend2}
+            guild.get_member = lambda uid: None
+            guild.fetch_member = AsyncMock(side_effect=lambda uid: members[uid])
+
+            # Bots & webhooks ignored completely
+            await b.on_message(make_message(bot_user, guild, chan, "ა" * 500))
+            await b.on_message(make_message(friend1, guild, chan, "ა" * 500, webhook_id=123))
+            self.assertEqual(b.store.daily, {})
+
+            # Owner & Admin skipped for yap tracking, still get 6-7 reply
+            m_owner = make_message(owner, guild, chan, "owner 67 " * 5)
+            await b.on_message(m_owner)
+            self.assertEqual(b.store.daily, {})
+            m_owner.reply.assert_awaited_once()
+
+            # Even pre-existing Owner/Admin entries in yap_stats.json are skipped on reveal
+            b.store.record_message(1, 500, 777, 9000, "Owner")
+            b.store.record_message(1, 501, 777, 8000, "Admin")
+            b.store.record_message(1, 101, 777, 250, "Friend1")
+            b.store.record_message(1, 102, 777, 100, "Friend2")
+            for _ in range(5):
+                b.store.record_six_seven(1, 501, 777)
+            for _ in range(2):
+                b.store.record_six_seven(1, 102, 777)
+
+            await b.announce_daily_top_yappers()
+            self.assertEqual(b.store.timeout_tokens[1].user_id, 101)
+            self.assertEqual(b.store.six_seven_shields[1].user_id, 102)
+
+    async def test_daily_archive_never_overwrites(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b, guild, chan, td_path = self._build_env(td)
+            u1 = make_member(101)
+            guild.get_member = lambda uid: u1 if uid == 101 else None
+
+            await b.on_message(make_message(u1, guild, chan, "პირველი რაუნდი"))
+            await b.announce_daily_top_yappers()
+
+            await b.on_message(make_message(u1, guild, chan, "მეორე რაუნდი"))
+            await b.announce_daily_top_yappers()
+
+            files = sorted((td_path / "stats_history").glob("*.json"))
+            self.assertEqual(len(files), 2)
+            self.assertTrue(files[1].name.endswith("_2.json"))
+            first_json = json.loads(files[0].read_text(encoding="utf-8"))
+            second_json = json.loads(files[1].read_text(encoding="utf-8"))
+            self.assertEqual(first_json["guilds"]["1"]["yap_leaderboard"][0]["chars"], 14)
+            self.assertEqual(second_json["guilds"]["1"]["yap_leaderboard"][0]["chars"], 12)
+
+    async def test_timeout_prize_and_six_seven_uno_reverse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b, guild, chan, _ = self._build_env(td)
+            yapper = make_member(101, role_pos=3)
+            leader67 = make_member(102, role_pos=3)
+            victim = make_member(103, role_pos=3)
+            members = {101: yapper, 102: leader67, 103: victim}
+            guild.get_member = lambda uid: members.get(uid)
+
+            await b.on_message(make_message(yapper, guild, chan, "ა" * 200))
+            await b.on_message(make_message(leader67, guild, chan, "6-7"))
+            await b.announce_daily_top_yappers()
+
+            timeout_cmd = b.get_command("timeout")
+            self.assertIsNotNone(timeout_cmd)
+
+            ctx = MagicMock()
+            ctx.guild = guild
+            ctx.author = yapper
+            ctx.send = AsyncMock()
+
+            # > 10 minutes rejected without consuming token
+            await timeout_cmd.callback(ctx, victim, args="11")
+            victim.timeout.assert_not_awaited()
+            self.assertFalse(b.store.timeout_tokens[1].used)
+
+            # Targeting 6-7 leader triggers Uno Reverse back onto yapper!
+            await timeout_cmd.callback(ctx, leader67, args="6")
+            leader67.timeout.assert_not_awaited()
+            yapper.timeout.assert_awaited_once()
+            self.assertEqual(yapper.timeout.call_args.args[0], timedelta(minutes=6))
+            self.assertTrue(b.store.timeout_tokens[1].used)
+            self.assertTrue(b.store.six_seven_shields[1].used)
+
+            # Second attempt fails because token is used
+            yapper.timeout.reset_mock()
+            await timeout_cmd.callback(ctx, victim, args="5")
+            victim.timeout.assert_not_awaited()
+
+    async def test_six_seven_daily_resets_after_round_and_board_shows_daily(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b, guild, chan, _ = self._build_env(td)
+            u1 = make_member(101, role_pos=3)
+            u2 = make_member(102, role_pos=3)
+            members = {101: u1, 102: u2}
+            guild.get_member = lambda uid: members.get(uid)
+
+            # Day 1: u1 uses 6-7 three times
+            for _ in range(3):
+                await b.on_message(make_message(u1, guild, chan, "6-7"))
+            self.assertEqual(b.store.six_seven_daily[1][101], 3)
+            self.assertEqual(b.store.six_seven_total[1][101], 3)
+
+            # End of Day 1 -> daily resets, all-time preserved
+            await b.announce_daily_top_yappers()
+            self.assertEqual(b.store.six_seven_daily, {})
+            self.assertEqual(b.store.six_seven_total[1][101], 3)
+
+            # Immediately after reset, !67 shows empty daily board (not yesterday's counts!)
+            cmd_67 = b.get_command("67")
+            self.assertIsNotNone(cmd_67)
+            ctx = MagicMock()
+            ctx.guild = guild
+            ctx.send = AsyncMock()
+            await cmd_67.callback(ctx)
+            board_empty = ctx.send.call_args.args[0]
+            self.assertIn("დღეს ჯერ არავის გამოუყენებია", board_empty)
+            self.assertNotIn("🥇", board_empty)
+
+            # Day 2: u2 uses 6-7 once -> reply starts at 1, !67 ranks u2 as #1 (not u1!)
+            m_day2 = make_message(u2, guild, chan, "six seven")
+            await b.on_message(m_day2)
+            reply_text = m_day2.reply.call_args.args[0]
+            self.assertIn("1", reply_text)
+
+            ctx.send.reset_mock()
+            await cmd_67.callback(ctx)
+            board_day2 = ctx.send.call_args.args[0]
+            self.assertIn("🥇 <@102> — **1-ჯერ**", board_day2)
+            self.assertNotIn("🥇 <@101>", board_day2)
+
+            # !67all still shows all-time history with u1 on top
+            cmd_67all = b.get_command("67all")
+            self.assertIsNotNone(cmd_67all)
+            ctx.send.reset_mock()
+            await cmd_67all.callback(ctx)
+            board_all = ctx.send.call_args.args[0]
+            self.assertIn("🥇 <@101> — **3-ჯერ**", board_all)
+            self.assertIn("🥈 <@102> — **1-ჯერ**", board_all)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
