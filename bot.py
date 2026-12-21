@@ -163,15 +163,15 @@ class BotConfig:
     six_seven_hater_ids: set[int]
     announce_channel_id: Optional[int]
     random_features_enabled: bool = True
-    random_reply_cooldown_minutes: int = 20
-    random_reply_chance: float = 0.03
-    random_keyword_chance: float = 0.45
-    random_essay_min_chars: int = 250
-    random_essay_chance: float = 0.35
-    random_late_night_chance: float = 0.20
-    random_reaction_chance: float = 0.04
-    random_reaction_cooldown_minutes: int = 5
-    dead_chat_hours: int = 5
+    random_reply_cooldown_minutes: int = 5
+    random_reply_chance: float = 0.20
+    random_keyword_chance: float = 0.80
+    random_essay_min_chars: int = 180
+    random_essay_chance: float = 0.65
+    random_late_night_chance: float = 0.45
+    random_reaction_chance: float = 0.15
+    random_reaction_cooldown_minutes: int = 2
+    dead_chat_hours: int = 4
     spontaneous_daily_enabled: bool = True
     deepseek_api_key: str = ""
     deepseek_model: str = DEFAULT_DEEPSEEK_MODEL
@@ -183,7 +183,7 @@ class BotConfig:
     deepseek_user_cooldown_seconds: int = 15
     deepseek_random_reply_ratio: float = 0.50
     vip_target_user_id: Optional[int] = DEFAULT_VIP_TARGET_USER_ID
-    vip_reply_cooldown_minutes: int = 6
+    vip_reply_cooldown_minutes: int = 4
     vip_entrance_hours: int = 3
     vip_reaction_chance: float = 0.25
     vip_reaction_cooldown_minutes: int = 3
@@ -226,31 +226,31 @@ class BotConfig:
             announce_channel_id=_parse_optional_int(os.getenv("ANNOUNCE_CHANNEL_ID")),
             random_features_enabled=_parse_bool(os.getenv("RANDOM_FEATURES_ENABLED"), default=True),
             random_reply_cooldown_minutes=_parse_int_range(
-                os.getenv("RANDOM_REPLY_COOLDOWN_MINUTES"), default=20, min_value=0, max_value=1440
+                os.getenv("RANDOM_REPLY_COOLDOWN_MINUTES"), default=5, min_value=0, max_value=1440
             ),
             random_reply_chance=_parse_float_range(
-                os.getenv("RANDOM_REPLY_CHANCE"), default=0.03, min_value=0.0, max_value=1.0
+                os.getenv("RANDOM_REPLY_CHANCE"), default=0.20, min_value=0.0, max_value=1.0
             ),
             random_keyword_chance=_parse_float_range(
-                os.getenv("RANDOM_KEYWORD_CHANCE"), default=0.45, min_value=0.0, max_value=1.0
+                os.getenv("RANDOM_KEYWORD_CHANCE"), default=0.80, min_value=0.0, max_value=1.0
             ),
             random_essay_min_chars=_parse_int_range(
-                os.getenv("RANDOM_ESSAY_MIN_CHARS"), default=250, min_value=50, max_value=4000
+                os.getenv("RANDOM_ESSAY_MIN_CHARS"), default=180, min_value=50, max_value=4000
             ),
             random_essay_chance=_parse_float_range(
-                os.getenv("RANDOM_ESSAY_CHANCE"), default=0.35, min_value=0.0, max_value=1.0
+                os.getenv("RANDOM_ESSAY_CHANCE"), default=0.65, min_value=0.0, max_value=1.0
             ),
             random_late_night_chance=_parse_float_range(
-                os.getenv("RANDOM_LATE_NIGHT_CHANCE"), default=0.20, min_value=0.0, max_value=1.0
+                os.getenv("RANDOM_LATE_NIGHT_CHANCE"), default=0.45, min_value=0.0, max_value=1.0
             ),
             random_reaction_chance=_parse_float_range(
-                os.getenv("RANDOM_REACTION_CHANCE"), default=0.04, min_value=0.0, max_value=1.0
+                os.getenv("RANDOM_REACTION_CHANCE"), default=0.15, min_value=0.0, max_value=1.0
             ),
             random_reaction_cooldown_minutes=_parse_int_range(
-                os.getenv("RANDOM_REACTION_COOLDOWN_MINUTES"), default=5, min_value=0, max_value=1440
+                os.getenv("RANDOM_REACTION_COOLDOWN_MINUTES"), default=2, min_value=0, max_value=1440
             ),
             dead_chat_hours=_parse_int_range(
-                os.getenv("DEAD_CHAT_HOURS"), default=5, min_value=1, max_value=72
+                os.getenv("DEAD_CHAT_HOURS"), default=4, min_value=1, max_value=72
             ),
             spontaneous_daily_enabled=_parse_bool(os.getenv("SPONTANEOUS_DAILY_ENABLED"), default=True),
             deepseek_api_key=(os.getenv("DEEPSEEK_API_KEY") or "").strip(),
@@ -276,7 +276,7 @@ class BotConfig:
             ),
             vip_target_user_id=vip_target_id,
             vip_reply_cooldown_minutes=_parse_int_range(
-                os.getenv("VIP_REPLY_COOLDOWN_MINUTES"), default=6, min_value=0, max_value=1440
+                os.getenv("VIP_REPLY_COOLDOWN_MINUTES"), default=4, min_value=0, max_value=1440
             ),
             vip_entrance_hours=_parse_int_range(
                 os.getenv("VIP_ENTRANCE_HOURS"), default=3, min_value=1, max_value=72
