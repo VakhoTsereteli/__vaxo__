@@ -16,6 +16,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import bot as bot_mod
+import deepseek_client as ds_mod
 import random_templates as tpl_mod
 
 
@@ -44,13 +45,24 @@ def make_member(
     return member
 
 
-def make_message(author: MagicMock, guild: MagicMock, channel: MagicMock, content: str, webhook_id=None) -> MagicMock:
+def make_message(
+    author: MagicMock,
+    guild: MagicMock,
+    channel: MagicMock,
+    content: str,
+    webhook_id=None,
+    mentions=None,
+    reference=None,
+) -> MagicMock:
     msg = MagicMock(spec=discord.Message)
     msg.author = author
     msg.guild = guild
     msg.channel = channel
     msg.content = content
     msg.webhook_id = webhook_id
+    msg.mentions = list(mentions) if mentions else []
+    msg.mention_everyone = False
+    msg.reference = reference
     msg.reply = AsyncMock()
     msg.add_reaction = AsyncMock()
     return msg
@@ -589,6 +601,120 @@ class TestRandomFeatures(unittest.IsolatedAsyncioTestCase):
                 sent_spont = await b.run_spontaneous_tick(now=datetime(2026, 12, 21, 18, 20, tzinfo=tz))
                 self.assertEqual(sent_spont, [(1, "spontaneous")])
                 chan.send.assert_awaited_once()
+
+
+class TestDeepSeekIntegration(unittest.IsolatedAsyncioTestCase):
+    def test_sanitize_ai_output_blocks_mass_mentions_and_truncates(self) -> None:
+        cleaned = ds_mod.sanitize_ai_output("გამარჯობა @everyone და @HERE!")
+        self.assertNotIn("@everyone", cleaned)
+        self.assertNotIn("@HERE", cleaned)
+        long_out = ds_mod.sanitize_ai_output("ა" * 2000, max_chars=100)
+        self.assertEqual(len(long_out), 100)
+        self.assertTrue(long_out.endswith("…"))
+
+    def test_ai_usage_daily_and_monthly_limits_and_rollover(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        usage = ds_mod.AIUsageState()
+        d1 = datetime(2026, 12, 21, 18, 0, tzinfo=tz)
+
+        ok, _ = usage.check_budget(d1, daily_limit=1000, monthly_limit=2500)
+        self.assertTrue(ok)
+
+        usage.record(d1, 1000)
+        ok, reason = usage.check_budget(d1, daily_limit=1000, monthly_limit=2500)
+        self.assertFalse(ok)
+        self.assertIn("დღიური", reason)
+
+        # Next day -> daily resets, monthly keeps accumulating
+        d2 = datetime(2026, 12, 22, 12, 0, tzinfo=tz)
+        ok, _ = usage.check_budget(d2, daily_limit=1000, monthly_limit=2500)
+        self.assertTrue(ok)
+        self.assertEqual(usage.day_tokens, 0)
+        self.assertEqual(usage.month_tokens, 1000)
+
+        usage.record(d2, 1500)
+        # Next day again -> daily resets, but monthly (2500/2500) blocks!
+        d3 = datetime(2026, 12, 23, 12, 0, tzinfo=tz)
+        ok, reason = usage.check_budget(d3, daily_limit=1000, monthly_limit=2500)
+        self.assertFalse(ok)
+        self.assertIn("თვიური", reason)
+
+        # Next month -> both daily and monthly reset!
+        next_month = datetime(2027, 1, 1, 10, 0, tzinfo=tz)
+        ok, _ = usage.check_budget(next_month, daily_limit=1000, monthly_limit=2500)
+        self.assertTrue(ok)
+        self.assertEqual(usage.month_tokens, 0)
+        self.assertEqual(usage.total_tokens, 2500)
+
+    async def test_direct_mention_uses_deepseek_enforces_limit_and_persists(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            stats_path = td_path / "yap_stats.json"
+            cfg = bot_mod.BotConfig(
+                token="dummy",
+                announce_hour=23,
+                announce_minute=59,
+                timezone="Asia/Tbilisi",
+                yap_min_chars=1,
+                ignore_user_ids=set(),
+                six_seven_hater_ids=set(),
+                announce_channel_id=None,
+                random_features_enabled=True,
+                random_reply_cooldown_minutes=0,
+                random_reply_chance=1.0,
+                deepseek_api_key="sk-test-key",
+                deepseek_model="deepseek-flash",
+                deepseek_max_output_tokens=160,
+                deepseek_daily_token_limit=500,
+                deepseek_monthly_token_limit=5000,
+                deepseek_user_cooldown_seconds=15,
+                deepseek_random_reply_ratio=1.0,
+            )
+            b = bot_mod.YapLeaderboardBot(cfg)
+            b.store = bot_mod.YapStatsStore(path=stats_path, history_dir=td_path / "stats_history")
+            b.deepseek.generate_reply = AsyncMock(
+                return_value=ds_mod.DeepSeekResult(
+                    text="მოკლე სასაცილო პასუხი 😎",
+                    prompt_tokens=300,
+                    completion_tokens=200,
+                    total_tokens=500,
+                )
+            )
+
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 1
+            guild.name = "Friends"
+            chan = MagicMock(spec=discord.TextChannel)
+            chan.id = 777
+            u1 = make_member(101, display_name="ვახო")
+
+            t0 = datetime(2026, 12, 21, 19, 0, tzinfo=tz)
+            m1 = make_message(u1, guild, chan, "რა ხდება ბოტ?")
+            await b.handle_direct_ai_reply(m1, "რა ხდება ბოტ?", now=t0)
+            m1.reply.assert_awaited_once()
+            self.assertEqual(m1.reply.call_args.args[0], "მოკლე სასაცილო პასუხი 😎")
+            self.assertEqual(b.store.ai_usage.day_tokens, 500)
+
+            # Persisted across restart
+            reloaded = bot_mod.YapStatsStore(path=stats_path, history_dir=td_path / "stats_history")
+            self.assertEqual(reloaded.ai_usage.day_tokens, 500)
+            b.store = reloaded
+
+            # Second direct chat after user cooldown -> blocked by 500 daily token limit (API NOT called!)
+            b.deepseek.generate_reply.reset_mock()
+            m2 = make_message(u1, guild, chan, "კიდევ ერთი კითხვა")
+            await b.handle_direct_ai_reply(m2, "კიდევ ერთი კითხვა", now=t0 + timedelta(seconds=30))
+            b.deepseek.generate_reply.assert_not_awaited()
+            self.assertIn("ლიმიტი ამოიწურა", m2.reply.call_args.args[0])
+
+            # Random reply when AI daily limit is exhausted -> falls back cleanly to static template!
+            m3 = make_message(u1, guild, chan, "ჩვეულებრივი გრძელი მესიჯი ტესტისთვის")
+            res3 = await b.maybe_handle_random_reply_and_reaction(
+                m3, msg_chars=36, triggered_six_seven=False, now=t0 + timedelta(minutes=5)
+            )
+            self.assertIn(res3, tpl_mod.GENERAL_ROAST_REPLIES)
+            b.deepseek.generate_reply.assert_not_awaited()
 
 
 if __name__ == "__main__":

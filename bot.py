@@ -17,6 +17,12 @@ import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from deepseek_client import (
+    AIUsageState,
+    DEFAULT_DEEPSEEK_BASE_URL,
+    DEFAULT_DEEPSEEK_MODEL,
+    DeepSeekClient,
+)
 from random_templates import (
     DAILY_DEBATE_QUESTIONS,
     DEAD_CHAT_MESSAGES,
@@ -151,6 +157,15 @@ class BotConfig:
     random_reaction_cooldown_minutes: int = 5
     dead_chat_hours: int = 5
     spontaneous_daily_enabled: bool = True
+    deepseek_api_key: str = ""
+    deepseek_model: str = DEFAULT_DEEPSEEK_MODEL
+    deepseek_base_url: str = DEFAULT_DEEPSEEK_BASE_URL
+    deepseek_max_output_tokens: int = 160
+    deepseek_daily_token_limit: int = 50_000
+    deepseek_monthly_token_limit: int = 500_000
+    deepseek_context_messages: int = 6
+    deepseek_user_cooldown_seconds: int = 15
+    deepseek_random_reply_ratio: float = 0.50
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -209,6 +224,27 @@ class BotConfig:
                 os.getenv("DEAD_CHAT_HOURS"), default=5, min_value=1, max_value=72
             ),
             spontaneous_daily_enabled=_parse_bool(os.getenv("SPONTANEOUS_DAILY_ENABLED"), default=True),
+            deepseek_api_key=(os.getenv("DEEPSEEK_API_KEY") or "").strip(),
+            deepseek_model=(os.getenv("DEEPSEEK_MODEL") or DEFAULT_DEEPSEEK_MODEL).strip(),
+            deepseek_base_url=(os.getenv("DEEPSEEK_BASE_URL") or DEFAULT_DEEPSEEK_BASE_URL).strip(),
+            deepseek_max_output_tokens=_parse_int_range(
+                os.getenv("DEEPSEEK_MAX_OUTPUT_TOKENS"), default=160, min_value=16, max_value=1000
+            ),
+            deepseek_daily_token_limit=_parse_int_range(
+                os.getenv("DEEPSEEK_DAILY_TOKEN_LIMIT"), default=50_000, min_value=0, max_value=50_000_000
+            ),
+            deepseek_monthly_token_limit=_parse_int_range(
+                os.getenv("DEEPSEEK_MONTHLY_TOKEN_LIMIT"), default=500_000, min_value=0, max_value=500_000_000
+            ),
+            deepseek_context_messages=_parse_int_range(
+                os.getenv("DEEPSEEK_CONTEXT_MESSAGES"), default=6, min_value=0, max_value=20
+            ),
+            deepseek_user_cooldown_seconds=_parse_int_range(
+                os.getenv("DEEPSEEK_USER_COOLDOWN_SECONDS"), default=15, min_value=0, max_value=3600
+            ),
+            deepseek_random_reply_ratio=_parse_float_range(
+                os.getenv("DEEPSEEK_RANDOM_REPLY_RATIO"), default=0.50, min_value=0.0, max_value=1.0
+            ),
         )
 
 
@@ -383,6 +419,7 @@ class YapStatsStore:
         self.six_seven_daily: dict[int, dict[int, int]] = {}
         self.timeout_tokens: dict[int, TimeoutPrizeToken] = {}
         self.six_seven_shields: dict[int, SixSevenShieldToken] = {}
+        self.ai_usage: AIUsageState = AIUsageState()
         self.load()
 
     def load(self) -> None:
@@ -438,6 +475,20 @@ class YapStatsStore:
                 for gid, s in raw.get("six_seven_shields", {}).items()
                 if isinstance(s, dict) and "user_id" in s
             }
+            raw_ai = raw.get("ai_usage")
+            if isinstance(raw_ai, dict):
+                self.ai_usage = AIUsageState(
+                    day=str(raw_ai.get("day", "")),
+                    day_tokens=int(raw_ai.get("day_tokens", 0)),
+                    day_requests=int(raw_ai.get("day_requests", 0)),
+                    month=str(raw_ai.get("month", "")),
+                    month_tokens=int(raw_ai.get("month_tokens", 0)),
+                    month_requests=int(raw_ai.get("month_requests", 0)),
+                    total_tokens=int(raw_ai.get("total_tokens", 0)),
+                    total_requests=int(raw_ai.get("total_requests", 0)),
+                )
+            else:
+                self.ai_usage = AIUsageState()
         except Exception as exc:
             logger.warning("yap_stats.json-ის წაკითხვა ვერ მოხერხდა (%s) — იწყება სუფთა სტატისტიკით.", exc)
             self.daily = {}
@@ -447,6 +498,7 @@ class YapStatsStore:
             self.six_seven_daily = {}
             self.timeout_tokens = {}
             self.six_seven_shields = {}
+            self.ai_usage = AIUsageState()
 
     def save(self) -> None:
         payload = {
@@ -473,6 +525,7 @@ class YapStatsStore:
             "six_seven_shields": {
                 str(gid): asdict(shield) for gid, shield in self.six_seven_shields.items()
             },
+            "ai_usage": asdict(self.ai_usage),
         }
         tmp_path = self.path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -609,6 +662,18 @@ class YapStatsStore:
             shield.used = True
             self.save()
 
+    def can_use_ai(self, now: datetime, daily_limit: int, monthly_limit: int) -> tuple[bool, str]:
+        changed = self.ai_usage.rollover(now)
+        ok, reason = self.ai_usage.check_budget(now, daily_limit, monthly_limit)
+        if changed:
+            self.save()
+        return ok, reason
+
+    def record_ai_usage(self, now: datetime, tokens_used: int) -> AIUsageState:
+        self.ai_usage.record(now, tokens_used)
+        self.save()
+        return self.ai_usage
+
 
 class YapLeaderboardBot(commands.Bot):
     def __init__(self, config: BotConfig) -> None:
@@ -626,11 +691,18 @@ class YapLeaderboardBot(commands.Bot):
         self.tz = ZoneInfo(config.timezone)
         self.store = YapStatsStore()
         self.timeout_lock = asyncio.Lock()
+        self.ai_lock = asyncio.Lock()
         self.picker = TemplatePicker()
+        self.deepseek = DeepSeekClient(
+            api_key=config.deepseek_api_key,
+            model=config.deepseek_model,
+            base_url=config.deepseek_base_url,
+            max_output_tokens=config.deepseek_max_output_tokens,
+        )
         self._scheduler_task: Optional[asyncio.Task[None]] = None
         self._spontaneous_task: Optional[asyncio.Task[None]] = None
 
-        # Runtime state for random replies, reactions, and spontaneous messages
+        # Runtime state for random replies, reactions, AI context, and spontaneous messages
         self.last_random_reply_at: dict[int, datetime] = {}
         self.last_random_reaction_at: dict[int, datetime] = {}
         self.last_human_message_at: dict[int, datetime] = {}
@@ -638,6 +710,8 @@ class YapLeaderboardBot(commands.Bot):
         self.last_spontaneous_at: dict[int, datetime] = {}
         self.known_active_users: dict[int, set[int]] = {}
         self._daily_spontaneous_schedule: dict[int, tuple[str, list[datetime]]] = {}
+        self.channel_context: dict[int, deque[dict[str, str]]] = {}
+        self.last_ai_user_at: dict[int, datetime] = {}
 
     async def setup_hook(self) -> None:
         self._scheduler_task = asyncio.create_task(self._daily_announce_worker())
@@ -652,6 +726,7 @@ class YapLeaderboardBot(commands.Bot):
                     await task
                 except asyncio.CancelledError:
                     pass
+        await self.deepseek.close()
         self.store.save()
         await super().close()
 
@@ -666,6 +741,16 @@ class YapLeaderboardBot(commands.Bot):
             self.config.announce_minute,
             self.config.timezone,
         )
+        if self.deepseek.is_configured:
+            logger.info(
+                "🤖 DeepSeek ჩართულია (%s | ლიმიტები: %d/პასუხი, %s/დღე, %s/თვე).",
+                self.config.deepseek_model,
+                self.config.deepseek_max_output_tokens,
+                f"{self.config.deepseek_daily_token_limit:,}",
+                f"{self.config.deepseek_monthly_token_limit:,}",
+            )
+        else:
+            logger.info("ℹ️ DEEPSEEK_API_KEY ცარიელია — AI პასუხები გამორთულია, მუშაობს მხოლოდ შაბლონები.")
 
     async def on_message(self, message: discord.Message) -> None:
         if (
@@ -738,13 +823,157 @@ class YapLeaderboardBot(commands.Bot):
             except discord.HTTPException as exc:
                 logger.warning("6-7 პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
 
-        if self.config.random_features_enabled:
+        handled_direct_ai = False
+        if not triggered_six_seven and self._is_direct_bot_interaction(message):
+            prompt_text = self._strip_bot_mention(message.content)
+            handled_direct_ai = await self.handle_direct_ai_reply(message, prompt_text, now=now)
+
+        if self.config.random_features_enabled and not handled_direct_ai:
             await self.maybe_handle_random_reply_and_reaction(
                 message=message,
                 msg_chars=msg_chars,
                 triggered_six_seven=triggered_six_seven,
                 now=now,
             )
+
+        self._append_channel_context(
+            channel_id=message.channel.id,
+            role="user",
+            content=f"{message.author.display_name}: {message.content[:280]}",
+        )
+
+    def _append_channel_context(self, channel_id: int, role: str, content: str) -> None:
+        max_ctx = self.config.deepseek_context_messages
+        if max_ctx <= 0 or not content.strip():
+            return
+        buf = self.channel_context.get(channel_id)
+        if buf is None or buf.maxlen != max_ctx:
+            buf = deque(maxlen=max_ctx)
+            self.channel_context[channel_id] = buf
+        buf.append({"role": role, "content": content.strip()[:300]})
+
+    def _is_direct_bot_interaction(self, message: discord.Message) -> bool:
+        if self.user is None:
+            return False
+        if not message.mention_everyone and any(u.id == self.user.id for u in message.mentions):
+            return True
+        if message.reference is not None and isinstance(message.reference.resolved, discord.Message):
+            if message.reference.resolved.author.id == self.user.id:
+                return True
+        return False
+
+    def _strip_bot_mention(self, content: str) -> str:
+        if self.user is None:
+            return content.strip()
+        return re.sub(rf"<@!?{self.user.id}>", "", content).strip()
+
+    async def generate_ai_reply(
+        self,
+        channel_id: int,
+        prompt_text: str,
+        mode: str = "chat",
+        now: Optional[datetime] = None,
+        max_tokens_override: Optional[int] = None,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Generates a DeepSeek reply while enforcing strict daily/monthly token limits.
+
+        Returns (reply_text, limit_or_error_reason).
+        """
+        if not self.deepseek.is_configured:
+            return None, "DEEPSEEK_API_KEY არ არის მითითებული."
+
+        now = now or datetime.now(self.tz)
+        async with self.ai_lock:
+            ok, reason = self.store.can_use_ai(
+                now=now,
+                daily_limit=self.config.deepseek_daily_token_limit,
+                monthly_limit=self.config.deepseek_monthly_token_limit,
+            )
+            if not ok:
+                return None, reason
+
+            context_snapshot = list(self.channel_context.get(channel_id, ()))
+            result = await self.deepseek.generate_reply(
+                prompt_text=prompt_text,
+                context_messages=context_snapshot,
+                mode=mode,
+                max_tokens_override=max_tokens_override,
+            )
+            if result is None:
+                return None, "DeepSeek API დროებით მიუწვდომელია."
+
+            self.store.record_ai_usage(now=now, tokens_used=result.total_tokens)
+            self._append_channel_context(channel_id=channel_id, role="assistant", content=result.text)
+            return result.text, None
+
+    async def handle_direct_ai_reply(
+        self,
+        message: discord.Message,
+        prompt_text: str,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        now = now or datetime.now(self.tz)
+        if not self.deepseek.is_configured:
+            fallback = self.picker.pick("keyword_bot_fallback", KEYWORD_TRIGGERS[0][1])
+            try:
+                await message.reply(fallback, mention_author=False)
+            except discord.HTTPException:
+                pass
+            return True
+
+        last_user = self.last_ai_user_at.get(message.author.id)
+        user_cd = timedelta(seconds=self.config.deepseek_user_cooldown_seconds)
+        if last_user is not None and (now - last_user) < user_cd:
+            return True
+
+        self.last_ai_user_at[message.author.id] = now
+        final_prompt = (
+            f"{message.author.display_name}: {prompt_text}"
+            if prompt_text
+            else f"{message.author.display_name}-მ უბრალოდ დაგთაგა და არაფერი მოგწერა."
+        )
+
+        reply_text: Optional[str] = None
+        err_reason: Optional[str] = None
+        try:
+            async with message.channel.typing():
+                reply_text, err_reason = await self.generate_ai_reply(
+                    channel_id=message.channel.id,
+                    prompt_text=final_prompt,
+                    mode="chat",
+                    now=now,
+                )
+        except (TypeError, AttributeError, discord.HTTPException):
+            reply_text, err_reason = await self.generate_ai_reply(
+                channel_id=message.channel.id,
+                prompt_text=final_prompt,
+                mode="chat",
+                now=now,
+            )
+
+        if reply_text is not None:
+            try:
+                await message.reply(
+                    reply_text,
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException as exc:
+                logger.warning("DeepSeek პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
+            return True
+
+        if err_reason and "ლიმიტი ამოიწურა" in err_reason:
+            try:
+                await message.reply(f"🔋 {err_reason}", mention_author=False)
+            except discord.HTTPException:
+                pass
+        else:
+            fallback = self.picker.pick("keyword_bot_fallback", KEYWORD_TRIGGERS[0][1])
+            try:
+                await message.reply(fallback, mention_author=False)
+            except discord.HTTPException:
+                pass
+        return True
 
     def _select_random_reply(self, content: str, msg_chars: int, now: datetime) -> Optional[str]:
         cleaned = _strip_discord_noise(content).strip()
@@ -813,8 +1042,25 @@ class YapLeaderboardBot(commands.Bot):
             return None
 
         self.last_random_reply_at[guild_id] = now
+
+        # Blend AI-generated contextual roasts with static templates (graceful fallback on limit/error)
+        if self.deepseek.is_configured and random.random() < self.config.deepseek_random_reply_ratio:
+            ai_text, _ = await self.generate_ai_reply(
+                channel_id=message.channel.id,
+                prompt_text=f"{message.author.display_name}: {message.content}",
+                mode="roast",
+                now=now,
+                max_tokens_override=90,
+            )
+            if ai_text is not None:
+                reply_text = ai_text
+
         try:
-            await message.reply(reply_text, mention_author=False)
+            await message.reply(
+                reply_text,
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
         except discord.HTTPException as exc:
             logger.warning("Random პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
             return None
@@ -1498,6 +1744,31 @@ def register_commands(bot: YapLeaderboardBot) -> None:
                 f"🔨👑 **Top Yapper-ის ძალა ამოქმედდა!**\n"
                 f"{ctx.author.mention}-მ {member.mention}-ს დაადო **{minutes} წუთიანი timeout** 🔇{reason_line}"
             )
+
+    @bot.command(name="ask")
+    async def ask_ai(ctx: commands.Context[YapLeaderboardBot], *, question: str = "") -> None:
+        if ctx.guild is None:
+            return
+        if not question.strip():
+            await ctx.send("ℹ️ გამოყენება: `!ask შენი კითხვა` *(ან უბრალოდ დამთაგე `@`)*")
+            return
+        await bot.handle_direct_ai_reply(ctx.message, question.strip())
+
+    @bot.command(name="aiusage", aliases=["aistats", "aitokens"])
+    async def ai_usage(ctx: commands.Context[YapLeaderboardBot]) -> None:
+        now = datetime.now(bot.tz)
+        if bot.store.ai_usage.rollover(now):
+            bot.store.save()
+        u = bot.store.ai_usage
+        status = f"ჩართულია ✅ (`{bot.config.deepseek_model}`)" if bot.deepseek.is_configured else "გამორთულია ❌ (`DEEPSEEK_API_KEY` ცარიელია)"
+        daily_lim = f"{bot.config.deepseek_daily_token_limit:,}" if bot.config.deepseek_daily_token_limit > 0 else "ულიმიტო"
+        monthly_lim = f"{bot.config.deepseek_monthly_token_limit:,}" if bot.config.deepseek_monthly_token_limit > 0 else "ულიმიტო"
+        await ctx.send(
+            f"🤖 **DeepSeek AI სტატუსი:** {status}\n"
+            f"📅 **დღეს ({u.day}):** `{u.day_tokens:,}` / `{daily_lim}` ტოკენი ({u.day_requests} მოთხოვნა)\n"
+            f"🗓️ **თვეში ({u.month}):** `{u.month_tokens:,}` / `{monthly_lim}` ტოკენი ({u.month_requests} მოთხოვნა)\n"
+            f"🔒 **მაქს. პასუხი:** `{bot.config.deepseek_max_output_tokens}` ტოკენი | **სულ ისტორიაში:** `{u.total_tokens:,}` ტოკენი"
+        )
 
     @bot.command(name="yapnow")
     @commands.has_permissions(administrator=True)
