@@ -16,6 +16,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import bot as bot_mod
+import random_templates as tpl_mod
 
 
 def make_member(
@@ -417,6 +418,177 @@ class TestBotEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(m_hater.reply.call_args.kwargs.get("mention_author"))
             self.assertEqual(m_hater.add_reaction.await_count, len(bot_mod.SIX_SEVEN_HATER_REACTIONS))
             self.assertEqual(b.store.six_seven_daily[1][382832082851725312], 1)
+
+
+class TestRandomFeatures(unittest.IsolatedAsyncioTestCase):
+    def test_template_pools_integrity_and_picker_anti_repeat(self) -> None:
+        self.assertGreaterEqual(len(tpl_mod.GENERAL_ROAST_REPLIES), 40)
+        self.assertGreaterEqual(len(tpl_mod.ESSAY_ROAST_REPLIES), 15)
+        self.assertGreaterEqual(len(tpl_mod.LATE_NIGHT_REPLIES), 15)
+        self.assertGreaterEqual(len(tpl_mod.DEAD_CHAT_MESSAGES), 20)
+        self.assertGreaterEqual(len(tpl_mod.HOROSCOPE_VIBE_MESSAGES), 25)
+        self.assertGreaterEqual(len(tpl_mod.DAILY_DEBATE_QUESTIONS), 25)
+        self.assertGreaterEqual(len(tpl_mod.FAKE_SYSTEM_PANIC_MESSAGES), 15)
+        self.assertGreaterEqual(len(tpl_mod.RANDOM_REACTION_EMOJIS), 15)
+        self.assertGreaterEqual(len(tpl_mod.KEYWORD_TRIGGERS), 5)
+
+        for tmpl in tpl_mod.HOROSCOPE_VIBE_MESSAGES:
+            formatted = tmpl.format(mention="<@123>")
+            self.assertIn("<@123>", formatted)
+
+        picker = bot_mod.TemplatePicker()
+        sample = ("a", "b", "c", "d", "e", "f")
+        seen = [picker.pick("test", sample) for _ in range(3)]
+        self.assertEqual(len(set(seen)), 3, "Picker should not repeat within half the pool size")
+
+    async def test_keyword_essay_night_roast_cooldown_and_reactions(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = bot_mod.BotConfig(
+                token="dummy",
+                announce_hour=23,
+                announce_minute=59,
+                timezone="Asia/Tbilisi",
+                yap_min_chars=1,
+                ignore_user_ids=set(),
+                six_seven_hater_ids=set(),
+                announce_channel_id=None,
+                random_features_enabled=True,
+                random_reply_cooldown_minutes=20,
+                random_reply_chance=1.0,
+                random_keyword_chance=1.0,
+                random_essay_min_chars=250,
+                random_essay_chance=1.0,
+                random_late_night_chance=1.0,
+                random_reaction_chance=1.0,
+                random_reaction_cooldown_minutes=5,
+            )
+            b = bot_mod.YapLeaderboardBot(cfg)
+            b.store = bot_mod.YapStatsStore(path=td_path / "yap_stats.json", history_dir=td_path / "stats_history")
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 1
+            guild.name = "Friends"
+            chan = MagicMock(spec=discord.TextChannel)
+            chan.id = 777
+            u1 = make_member(101)
+
+            t0 = datetime(2026, 12, 21, 15, 0, tzinfo=tz)
+
+            # 1. Keyword trigger ("ბოტი") + reaction fires
+            m1 = make_message(u1, guild, chan, "ეს ბოტი მაგარია")
+            res1 = await b.maybe_handle_random_reply_and_reaction(m1, msg_chars=16, triggered_six_seven=False, now=t0)
+            self.assertIn(res1, tpl_mod.KEYWORD_TRIGGERS[0][1])
+            m1.reply.assert_awaited_once()
+            m1.add_reaction.assert_awaited_once()
+
+            # 2. Within 20-min cooldown -> text reply blocked; within 5-min reaction cooldown -> reaction blocked
+            m2 = make_message(u1, guild, chan, "ხინკალი მშია ძალიან")
+            res2 = await b.maybe_handle_random_reply_and_reaction(
+                m2, msg_chars=20, triggered_six_seven=False, now=t0 + timedelta(minutes=2)
+            )
+            self.assertIsNone(res2)
+            m2.reply.assert_not_awaited()
+            m2.add_reaction.assert_not_awaited()
+
+            # 3. After cooldown -> Essay roast fires on 250+ chars
+            m3 = make_message(u1, guild, chan, "ა" * 300)
+            res3 = await b.maybe_handle_random_reply_and_reaction(
+                m3, msg_chars=300, triggered_six_seven=False, now=t0 + timedelta(minutes=25)
+            )
+            self.assertIn(res3, tpl_mod.ESSAY_ROAST_REPLIES)
+
+            # 4. At 04:00 AM -> Late-night roast fires on short message
+            m4 = make_message(u1, guild, chan, "როგორ ხართ")
+            res4 = await b.maybe_handle_random_reply_and_reaction(
+                m4, msg_chars=10, triggered_six_seven=False, now=datetime(2026, 12, 22, 4, 15, tzinfo=tz)
+            )
+            self.assertIn(res4, tpl_mod.LATE_NIGHT_REPLIES)
+
+            # 5. If 6-7 already triggered -> no double reply!
+            m5 = make_message(u1, guild, chan, "ბოტი 6-7")
+            res5 = await b.maybe_handle_random_reply_and_reaction(
+                m5, msg_chars=8, triggered_six_seven=True, now=datetime(2026, 12, 22, 16, 0, tzinfo=tz)
+            )
+            self.assertIsNone(res5)
+            m5.reply.assert_not_awaited()
+
+            # 6. Profanity trigger fires on swearing, does NOT false-positive on normal Georgian words
+            swear_pattern, swear_replies = tpl_mod.KEYWORD_TRIGGERS[-1]
+            for should_hit in ("wtf bro", "ბლიად", "ტრაკში", "sheveci", "naxui"):
+                with self.subTest(swear=should_hit):
+                    self.assertIsNotNone(swear_pattern.search(should_hit))
+            for safe_word in ("სირცხვილი", "სირბილი", "სირია", "ყველა", "ბოდიში", "ტრაქტორი"):
+                with self.subTest(safe=safe_word):
+                    self.assertIsNone(swear_pattern.search(safe_word))
+
+            m6 = make_message(u1, guild, chan, "wtf რა ხდება")
+            res6 = await b.maybe_handle_random_reply_and_reaction(
+                m6, msg_chars=12, triggered_six_seven=False, now=datetime(2026, 12, 22, 17, 0, tzinfo=tz)
+            )
+            self.assertIn(res6, swear_replies)
+
+    async def test_dead_chat_quiet_hours_and_spontaneous_schedule(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = bot_mod.BotConfig(
+                token="dummy",
+                announce_hour=23,
+                announce_minute=59,
+                timezone="Asia/Tbilisi",
+                yap_min_chars=1,
+                ignore_user_ids=set(),
+                six_seven_hater_ids=set(),
+                announce_channel_id=777,
+                random_features_enabled=True,
+                dead_chat_hours=5,
+                spontaneous_daily_enabled=True,
+            )
+            b = bot_mod.YapLeaderboardBot(cfg)
+            b.store = bot_mod.YapStatsStore(path=td_path / "yap_stats.json", history_dir=td_path / "stats_history")
+
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 1
+            guild.name = "Friends"
+            guild.system_channel = None
+            chan = MagicMock(spec=discord.TextChannel)
+            chan.id = 777
+            chan.send = AsyncMock()
+            guild.get_channel_or_thread = lambda cid: chan if cid == 777 else None
+
+            # Patch bot.guilds property via _connection or subclass? Easier: replace guilds via property patch
+            with unittest.mock.patch.object(type(b), "guilds", new_callable=unittest.mock.PropertyMock, return_value=[guild]):
+                b.known_active_users[1] = {101, 102}
+                b.last_human_message_at[1] = datetime(2026, 12, 21, 10, 0, tzinfo=tz)
+
+                # Quiet hours (04:00 AM) -> nothing sent even if >5h silence
+                sent_night = await b.run_spontaneous_tick(now=datetime(2026, 12, 22, 4, 0, tzinfo=tz))
+                self.assertEqual(sent_night, [])
+                chan.send.assert_not_awaited()
+
+                # Daytime 15:30 (>5h since 10:00) -> dead-chat revive fires ONCE
+                sent_dead = await b.run_spontaneous_tick(now=datetime(2026, 12, 21, 15, 30, tzinfo=tz))
+                self.assertEqual(sent_dead, [(1, "dead")])
+                chan.send.assert_awaited_once()
+                self.assertIn(chan.send.call_args.args[0], tpl_mod.DEAD_CHAT_MESSAGES)
+
+                # Next tick at 15:40 -> must NOT double-post dead-chat revive!
+                chan.send.reset_mock()
+                sent_again = await b.run_spontaneous_tick(now=datetime(2026, 12, 21, 15, 40, tzinfo=tz))
+                self.assertEqual(sent_again, [])
+                chan.send.assert_not_awaited()
+
+                # Scheduled daytime spontaneous event fires when due (after 2h spacing)
+                b.last_human_message_at[1] = datetime(2026, 12, 21, 18, 0, tzinfo=tz)
+                b.dead_chat_revived[1] = False
+                b._daily_spontaneous_schedule[1] = (
+                    "2026-12-21",
+                    [datetime(2026, 12, 21, 18, 15, tzinfo=tz)],
+                )
+                sent_spont = await b.run_spontaneous_tick(now=datetime(2026, 12, 21, 18, 20, tzinfo=tz))
+                self.assertEqual(sent_spont, [(1, "spontaneous")])
+                chan.send.assert_awaited_once()
 
 
 if __name__ == "__main__":

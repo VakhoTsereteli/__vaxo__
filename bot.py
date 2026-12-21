@@ -6,15 +6,28 @@ import logging
 import os
 import random
 import re
+from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
+
+from random_templates import (
+    DAILY_DEBATE_QUESTIONS,
+    DEAD_CHAT_MESSAGES,
+    ESSAY_ROAST_REPLIES,
+    FAKE_SYSTEM_PANIC_MESSAGES,
+    GENERAL_ROAST_REPLIES,
+    HOROSCOPE_VIBE_MESSAGES,
+    KEYWORD_TRIGGERS,
+    LATE_NIGHT_REPLIES,
+    RANDOM_REACTION_EMOJIS,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 STATS_FILE = BASE_DIR / "yap_stats.json"
@@ -95,6 +108,17 @@ def _parse_int_range(value: Optional[str], default: int, min_value: int, max_val
     return max(min_value, min(parsed, max_value))
 
 
+def _parse_float_range(value: Optional[str], default: float, min_value: float, max_value: float) -> float:
+    parsed = default if (not value or not value.strip()) else float(value.strip())
+    return max(min_value, min(parsed, max_value))
+
+
+def _parse_bool(value: Optional[str], default: bool) -> bool:
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _parse_id_set(value: Optional[str]) -> set[int]:
     if not value or not value.strip():
         return set()
@@ -116,6 +140,17 @@ class BotConfig:
     ignore_user_ids: set[int]
     six_seven_hater_ids: set[int]
     announce_channel_id: Optional[int]
+    random_features_enabled: bool = True
+    random_reply_cooldown_minutes: int = 20
+    random_reply_chance: float = 0.03
+    random_keyword_chance: float = 0.45
+    random_essay_min_chars: int = 250
+    random_essay_chance: float = 0.35
+    random_late_night_chance: float = 0.20
+    random_reaction_chance: float = 0.04
+    random_reaction_cooldown_minutes: int = 5
+    dead_chat_hours: int = 5
+    spontaneous_daily_enabled: bool = True
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -145,7 +180,58 @@ class BotConfig:
             ignore_user_ids=_parse_id_set(ignore_raw),
             six_seven_hater_ids=hater_ids,
             announce_channel_id=_parse_optional_int(os.getenv("ANNOUNCE_CHANNEL_ID")),
+            random_features_enabled=_parse_bool(os.getenv("RANDOM_FEATURES_ENABLED"), default=True),
+            random_reply_cooldown_minutes=_parse_int_range(
+                os.getenv("RANDOM_REPLY_COOLDOWN_MINUTES"), default=20, min_value=0, max_value=1440
+            ),
+            random_reply_chance=_parse_float_range(
+                os.getenv("RANDOM_REPLY_CHANCE"), default=0.03, min_value=0.0, max_value=1.0
+            ),
+            random_keyword_chance=_parse_float_range(
+                os.getenv("RANDOM_KEYWORD_CHANCE"), default=0.45, min_value=0.0, max_value=1.0
+            ),
+            random_essay_min_chars=_parse_int_range(
+                os.getenv("RANDOM_ESSAY_MIN_CHARS"), default=250, min_value=50, max_value=4000
+            ),
+            random_essay_chance=_parse_float_range(
+                os.getenv("RANDOM_ESSAY_CHANCE"), default=0.35, min_value=0.0, max_value=1.0
+            ),
+            random_late_night_chance=_parse_float_range(
+                os.getenv("RANDOM_LATE_NIGHT_CHANCE"), default=0.20, min_value=0.0, max_value=1.0
+            ),
+            random_reaction_chance=_parse_float_range(
+                os.getenv("RANDOM_REACTION_CHANCE"), default=0.04, min_value=0.0, max_value=1.0
+            ),
+            random_reaction_cooldown_minutes=_parse_int_range(
+                os.getenv("RANDOM_REACTION_COOLDOWN_MINUTES"), default=5, min_value=0, max_value=1440
+            ),
+            dead_chat_hours=_parse_int_range(
+                os.getenv("DEAD_CHAT_HOURS"), default=5, min_value=1, max_value=72
+            ),
+            spontaneous_daily_enabled=_parse_bool(os.getenv("SPONTANEOUS_DAILY_ENABLED"), default=True),
         )
+
+
+class TemplatePicker:
+    """Picks random templates while avoiding recently used items in each category."""
+
+    def __init__(self) -> None:
+        self._recent: dict[str, deque[int]] = {}
+
+    def pick(self, category: str, items: Sequence[str]) -> str:
+        if not items:
+            raise ValueError(f"Template pool {category!r} is empty")
+        if len(items) == 1:
+            return items[0]
+        history_len = max(1, len(items) // 2)
+        recent = self._recent.get(category)
+        if recent is None or recent.maxlen != history_len:
+            recent = deque(maxlen=history_len)
+            self._recent[category] = recent
+        candidates = [idx for idx in range(len(items)) if idx not in recent]
+        chosen = random.choice(candidates if candidates else list(range(len(items))))
+        recent.append(chosen)
+        return items[chosen]
 
 
 @dataclass
@@ -540,22 +626,39 @@ class YapLeaderboardBot(commands.Bot):
         self.tz = ZoneInfo(config.timezone)
         self.store = YapStatsStore()
         self.timeout_lock = asyncio.Lock()
+        self.picker = TemplatePicker()
         self._scheduler_task: Optional[asyncio.Task[None]] = None
+        self._spontaneous_task: Optional[asyncio.Task[None]] = None
+
+        # Runtime state for random replies, reactions, and spontaneous messages
+        self.last_random_reply_at: dict[int, datetime] = {}
+        self.last_random_reaction_at: dict[int, datetime] = {}
+        self.last_human_message_at: dict[int, datetime] = {}
+        self.dead_chat_revived: dict[int, bool] = {}
+        self.last_spontaneous_at: dict[int, datetime] = {}
+        self.known_active_users: dict[int, set[int]] = {}
+        self._daily_spontaneous_schedule: dict[int, tuple[str, list[datetime]]] = {}
 
     async def setup_hook(self) -> None:
         self._scheduler_task = asyncio.create_task(self._daily_announce_worker())
+        if self.config.random_features_enabled:
+            self._spontaneous_task = asyncio.create_task(self._spontaneous_worker())
 
     async def close(self) -> None:
-        if self._scheduler_task is not None and not self._scheduler_task.done():
-            self._scheduler_task.cancel()
-            try:
-                await self._scheduler_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._scheduler_task, self._spontaneous_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         self.store.save()
         await super().close()
 
     async def on_ready(self) -> None:
+        now = datetime.now(self.tz)
+        for guild in self.guilds:
+            self.last_human_message_at.setdefault(guild.id, now)
         logger.info("ბოტი გაშვებულია როგორც: %s (ID: %s)", self.user, self.user.id if self.user else "?")
         logger.info(
             "🏆 Top Yapper ყოველდღე გამოცხადდება %02d:%02d-ზე (%s).",
@@ -582,30 +685,38 @@ class YapLeaderboardBot(commands.Bot):
         if message.author.id in self.config.ignore_user_ids:
             return
 
+        now = datetime.now(self.tz)
+        guild_id = message.guild.id
+        self.last_human_message_at[guild_id] = now
+        self.dead_chat_revived[guild_id] = False
+        self.store.last_channel[guild_id] = message.channel.id
+        self.known_active_users.setdefault(guild_id, set()).add(message.author.id)
+
         author_is_admin = isinstance(message.author, discord.Member) and is_admin_or_owner(
             message.guild, message.author
         )
 
-        if not author_is_admin:
-            msg_chars = compute_message_chars(message)
-            if msg_chars > 0:
-                self.store.record_message(
-                    guild_id=message.guild.id,
-                    user_id=message.author.id,
-                    channel_id=message.channel.id,
-                    chars=msg_chars,
-                    username=message.author.display_name,
-                )
+        msg_chars = compute_message_chars(message)
+        if not author_is_admin and msg_chars > 0:
+            self.store.record_message(
+                guild_id=guild_id,
+                user_id=message.author.id,
+                channel_id=message.channel.id,
+                chars=msg_chars,
+                username=message.author.display_name,
+            )
 
+        triggered_six_seven = False
         if contains_six_seven(message.content):
+            triggered_six_seven = True
             user_daily, guild_daily, user_total, _ = self.store.record_six_seven(
-                guild_id=message.guild.id,
+                guild_id=guild_id,
                 user_id=message.author.id,
                 channel_id=message.channel.id,
             )
             is_hater = message.author.id in self.config.six_seven_hater_ids
             if is_hater:
-                reply_text = random.choice(SIX_SEVEN_HATER_REPLIES).format(
+                reply_text = self.picker.pick("six_seven_hater", SIX_SEVEN_HATER_REPLIES).format(
                     mention=message.author.mention,
                     user_daily=user_daily,
                     guild_daily=guild_daily,
@@ -617,7 +728,7 @@ class YapLeaderboardBot(commands.Bot):
                     except discord.HTTPException:
                         break
             else:
-                reply_text = random.choice(SIX_SEVEN_REPLIES).format(
+                reply_text = self.picker.pick("six_seven", SIX_SEVEN_REPLIES).format(
                     user_daily=user_daily,
                     guild_daily=guild_daily,
                     user_total=user_total,
@@ -626,6 +737,241 @@ class YapLeaderboardBot(commands.Bot):
                 await message.reply(reply_text, mention_author=is_hater)
             except discord.HTTPException as exc:
                 logger.warning("6-7 პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
+
+        if self.config.random_features_enabled:
+            await self.maybe_handle_random_reply_and_reaction(
+                message=message,
+                msg_chars=msg_chars,
+                triggered_six_seven=triggered_six_seven,
+                now=now,
+            )
+
+    def _select_random_reply(self, content: str, msg_chars: int, now: datetime) -> Optional[str]:
+        cleaned = _strip_discord_noise(content).strip()
+        if not cleaned:
+            return None
+
+        # 1. Keyword triggers
+        for idx, (pattern, replies) in enumerate(KEYWORD_TRIGGERS):
+            if pattern.search(cleaned):
+                if random.random() < self.config.random_keyword_chance:
+                    return self.picker.pick(f"keyword_{idx}", replies)
+                break
+
+        # 2. Long essay roast
+        if msg_chars >= self.config.random_essay_min_chars:
+            if random.random() < self.config.random_essay_chance:
+                return self.picker.pick("essay", ESSAY_ROAST_REPLIES)
+
+        # 3. Late-night roast (03:00 - 05:59 local time)
+        if 3 <= now.hour < 6:
+            if random.random() < self.config.random_late_night_chance:
+                return self.picker.pick("late_night", LATE_NIGHT_REPLIES)
+
+        # 4. General absurdist / fact-check / roast reply
+        if msg_chars >= 8 and random.random() < self.config.random_reply_chance:
+            return self.picker.pick("general_roast", GENERAL_ROAST_REPLIES)
+
+        return None
+
+    async def maybe_handle_random_reply_and_reaction(
+        self,
+        message: discord.Message,
+        msg_chars: int,
+        triggered_six_seven: bool,
+        now: Optional[datetime] = None,
+    ) -> Optional[str]:
+        assert message.guild is not None
+        now = now or datetime.now(self.tz)
+        guild_id = message.guild.id
+
+        # Silent random emoji reaction (independent of text reply cooldown)
+        if not triggered_six_seven and msg_chars > 0:
+            last_react = self.last_random_reaction_at.get(guild_id)
+            react_cd = timedelta(minutes=self.config.random_reaction_cooldown_minutes)
+            if (last_react is None or (now - last_react) >= react_cd) and (
+                random.random() < self.config.random_reaction_chance
+            ):
+                emoji = self.picker.pick("reaction", RANDOM_REACTION_EMOJIS)
+                try:
+                    await message.add_reaction(emoji)
+                    self.last_random_reaction_at[guild_id] = now
+                except discord.HTTPException:
+                    pass
+
+        # Skip text reply if 6-7 already replied to avoid double-replying
+        if triggered_six_seven:
+            return None
+
+        last_reply = self.last_random_reply_at.get(guild_id)
+        reply_cd = timedelta(minutes=self.config.random_reply_cooldown_minutes)
+        if last_reply is not None and (now - last_reply) < reply_cd:
+            return None
+
+        reply_text = self._select_random_reply(message.content, msg_chars, now)
+        if reply_text is None:
+            return None
+
+        self.last_random_reply_at[guild_id] = now
+        try:
+            await message.reply(reply_text, mention_author=False)
+        except discord.HTTPException as exc:
+            logger.warning("Random პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
+            return None
+        return reply_text
+
+    def _pick_random_active_user_id(self, guild_id: int) -> Optional[int]:
+        pool: set[int] = set(self.known_active_users.get(guild_id, set()))
+        pool.update(self.store.daily.get(guild_id, {}).keys())
+        pool.update(self.store.six_seven_total.get(guild_id, {}).keys())
+        pool.update(self.store.wins.get(guild_id, {}).keys())
+        pool.difference_update(self.config.ignore_user_ids)
+        if self.user is not None:
+            pool.discard(self.user.id)
+        if not pool:
+            return None
+        return random.choice(sorted(pool))
+
+    def _resolve_guild_channel(self, guild: discord.Guild) -> Optional[discord.TextChannel | discord.Thread]:
+        for cid in (self.config.announce_channel_id, self.store.last_channel.get(guild.id)):
+            if cid is None:
+                continue
+            ch = guild.get_channel_or_thread(cid)
+            if isinstance(ch, (discord.TextChannel, discord.Thread)):
+                return ch
+        if guild.system_channel is not None:
+            return guild.system_channel
+        return None
+
+    def _build_spontaneous_message(
+        self,
+        guild_id: int,
+        category: Optional[str] = None,
+    ) -> tuple[str, discord.AllowedMentions]:
+        if category is None:
+            roll = random.random()
+            if roll < 0.45:
+                category = "horoscope"
+            elif roll < 0.85:
+                category = "debate"
+            else:
+                category = "panic"
+
+        if category == "horoscope":
+            uid = self._pick_random_active_user_id(guild_id)
+            if uid is not None:
+                text = self.picker.pick("horoscope", HOROSCOPE_VIBE_MESSAGES).format(mention=f"<@{uid}>")
+                return text, discord.AllowedMentions(users=[discord.Object(id=uid)])
+            category = "debate"
+
+        if category == "panic":
+            return self.picker.pick("panic", FAKE_SYSTEM_PANIC_MESSAGES), discord.AllowedMentions.none()
+
+        if category == "dead":
+            return self.picker.pick("dead_chat", DEAD_CHAT_MESSAGES), discord.AllowedMentions.none()
+
+        return self.picker.pick("debate", DAILY_DEBATE_QUESTIONS), discord.AllowedMentions.none()
+
+    def _ensure_daily_spontaneous_schedule(self, guild_id: int, now: datetime) -> list[datetime]:
+        today_key = now.strftime("%Y-%m-%d")
+        existing = self._daily_spontaneous_schedule.get(guild_id)
+        if existing is not None and existing[0] == today_key:
+            return existing[1]
+
+        tz = now.tzinfo
+        d = now.date()
+        targets: list[datetime] = []
+
+        # Slot 1: afternoon (12:00 - 17:30)
+        slot1_min = random.randint(12 * 60, 17 * 60 + 30)
+        slot1 = datetime(d.year, d.month, d.day, slot1_min // 60, slot1_min % 60, tzinfo=tz)
+        if slot1 > now:
+            targets.append(slot1)
+
+        # Slot 2 (60% chance): evening (18:30 - 22:45)
+        if random.random() < 0.60:
+            slot2_min = random.randint(18 * 60 + 30, 22 * 60 + 45)
+            slot2 = datetime(d.year, d.month, d.day, slot2_min // 60, slot2_min % 60, tzinfo=tz)
+            if slot2 > now:
+                targets.append(slot2)
+
+        targets.sort()
+        self._daily_spontaneous_schedule[guild_id] = (today_key, targets)
+        return targets
+
+    async def run_spontaneous_tick(self, now: Optional[datetime] = None) -> list[tuple[int, str]]:
+        """Runs one check for dead-chat revives and scheduled daytime spontaneous messages."""
+        if not self.config.random_features_enabled:
+            return []
+
+        now = now or datetime.now(self.tz)
+        # Quiet hours guard: never send spontaneous messages between 23:00 and 10:59
+        if not (11 <= now.hour < 23):
+            return []
+
+        sent: list[tuple[int, str]] = []
+
+        for guild in self.guilds:
+            guild_id = guild.id
+            channel = self._resolve_guild_channel(guild)
+            if channel is None:
+                continue
+
+            # 1. Dead-chat revive check
+            last_human = self.last_human_message_at.get(guild_id)
+            if (
+                last_human is not None
+                and not self.dead_chat_revived.get(guild_id, False)
+                and (now - last_human) >= timedelta(hours=self.config.dead_chat_hours)
+            ):
+                text, mentions = self._build_spontaneous_message(guild_id, category="dead")
+                try:
+                    await channel.send(text, allowed_mentions=mentions)
+                    self.dead_chat_revived[guild_id] = True
+                    self.last_spontaneous_at[guild_id] = now
+                    sent.append((guild_id, "dead"))
+                    logger.info("🏜️ [%s] Dead-chat revive გაიგზავნა.", guild.name)
+                except discord.HTTPException as exc:
+                    logger.warning("[%s] Dead-chat revive ვერ გაიგზავნა: %s", guild.name, exc)
+                continue
+
+            # 2. Scheduled daily spontaneous event (horoscope / debate / rare fake panic)
+            if not self.config.spontaneous_daily_enabled:
+                continue
+
+            targets = self._ensure_daily_spontaneous_schedule(guild_id, now)
+            if not targets or now < targets[0]:
+                continue
+
+            # Pop all due targets (send at most one)
+            while targets and targets[0] <= now:
+                targets.pop(0)
+
+            last_spont = self.last_spontaneous_at.get(guild_id)
+            if last_spont is not None and (now - last_spont) < timedelta(hours=2):
+                continue
+
+            text, mentions = self._build_spontaneous_message(guild_id)
+            try:
+                await channel.send(text, allowed_mentions=mentions)
+                self.last_spontaneous_at[guild_id] = now
+                sent.append((guild_id, "spontaneous"))
+                logger.info("🎲 [%s] სპონტანური მესიჯი გაიგზავნა.", guild.name)
+            except discord.HTTPException as exc:
+                logger.warning("[%s] სპონტანური მესიჯი ვერ გაიგზავნა: %s", guild.name, exc)
+
+        return sent
+
+    async def _spontaneous_worker(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            await asyncio.sleep(600)  # Check every 10 minutes
+            if self.is_closed():
+                break
+            try:
+                await self.run_spontaneous_tick()
+            except Exception:
+                logger.exception("შეცდომა სპონტანური მესიჯის შემოწმებისას")
 
     async def _daily_announce_worker(self) -> None:
         await self.wait_until_ready()
@@ -1169,6 +1515,28 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             return
         bot.store.pop_guild_daily(ctx.guild.id)
         await ctx.send("🔄 დღის ლიდერბორდი გასუფთავდა.")
+
+    @bot.command(name="randomtest")
+    @commands.has_permissions(administrator=True)
+    async def randomtest(ctx: commands.Context[YapLeaderboardBot], category: str = "") -> None:
+        if ctx.guild is None:
+            return
+        cat = category.strip().lower()
+        if cat in {"roast", "general"}:
+            await ctx.send(bot.picker.pick("general_roast", GENERAL_ROAST_REPLIES))
+        elif cat == "essay":
+            await ctx.send(bot.picker.pick("essay", ESSAY_ROAST_REPLIES))
+        elif cat in {"night", "late"}:
+            await ctx.send(bot.picker.pick("late_night", LATE_NIGHT_REPLIES))
+        elif cat in {"swear", "gineba"}:
+            await ctx.send(bot.picker.pick("keyword_swear", KEYWORD_TRIGGERS[-1][1]))
+        elif cat in {"dead", "horoscope", "debate", "panic", ""}:
+            text, mentions = bot._build_spontaneous_message(ctx.guild.id, category=cat or None)
+            await ctx.send(text, allowed_mentions=mentions)
+        else:
+            await ctx.send(
+                "ℹ️ კატეგორიები: `!randomtest [roast | essay | night | swear | dead | horoscope | debate | panic]`"
+            )
 
     @bot.event
     async def on_command_error(ctx: commands.Context[YapLeaderboardBot], error: commands.CommandError) -> None:
