@@ -34,6 +34,22 @@ from random_templates import (
     LATE_NIGHT_REPLIES,
     RANDOM_REACTION_EMOJIS,
 )
+from special_target import (
+    CAPTCHA_SPECS,
+    DEFAULT_VIP_TARGET_USER_ID,
+    VIP_AI_DETECTOR_TEMPLATES,
+    VIP_ANTI_PURIST_SYSTEM_PROMPT,
+    VIP_COMMAND_WATERMARKS,
+    VIP_CRASH_LOGS,
+    VIP_ENTRANCE_ALERTS,
+    VIP_REACTION_EMOJIS,
+    VIP_TECH_TRIGGERS,
+    VIS_AR_MOSVLIA_RE,
+    VIS_AR_MOSVLIA_REPLIES,
+    CaptchaSpec,
+    check_captcha_answer,
+    format_incident_report,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 STATS_FILE = BASE_DIR / "yap_stats.json"
@@ -166,6 +182,12 @@ class BotConfig:
     deepseek_context_messages: int = 6
     deepseek_user_cooldown_seconds: int = 15
     deepseek_random_reply_ratio: float = 0.50
+    vip_target_user_id: Optional[int] = DEFAULT_VIP_TARGET_USER_ID
+    vip_reply_cooldown_minutes: int = 6
+    vip_entrance_hours: int = 3
+    vip_reaction_chance: float = 0.25
+    vip_reaction_cooldown_minutes: int = 3
+    vip_captcha_daily_max: int = 2
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -185,6 +207,13 @@ class BotConfig:
             if (haters_raw is not None and haters_raw.strip())
             else set(DEFAULT_SIX_SEVEN_HATER_IDS)
         )
+        vip_raw = os.getenv("VIP_TARGET_USER_ID")
+        if vip_raw is None or not vip_raw.strip():
+            vip_target_id: Optional[int] = DEFAULT_VIP_TARGET_USER_ID
+        elif vip_raw.strip().lower() in {"0", "none", "off", "false"}:
+            vip_target_id = None
+        else:
+            vip_target_id = int(vip_raw.strip())
 
         return cls(
             token=token,
@@ -244,6 +273,22 @@ class BotConfig:
             ),
             deepseek_random_reply_ratio=_parse_float_range(
                 os.getenv("DEEPSEEK_RANDOM_REPLY_RATIO"), default=0.50, min_value=0.0, max_value=1.0
+            ),
+            vip_target_user_id=vip_target_id,
+            vip_reply_cooldown_minutes=_parse_int_range(
+                os.getenv("VIP_REPLY_COOLDOWN_MINUTES"), default=6, min_value=0, max_value=1440
+            ),
+            vip_entrance_hours=_parse_int_range(
+                os.getenv("VIP_ENTRANCE_HOURS"), default=3, min_value=1, max_value=72
+            ),
+            vip_reaction_chance=_parse_float_range(
+                os.getenv("VIP_REACTION_CHANCE"), default=0.25, min_value=0.0, max_value=1.0
+            ),
+            vip_reaction_cooldown_minutes=_parse_int_range(
+                os.getenv("VIP_REACTION_COOLDOWN_MINUTES"), default=3, min_value=0, max_value=1440
+            ),
+            vip_captcha_daily_max=_parse_int_range(
+                os.getenv("VIP_CAPTCHA_DAILY_MAX"), default=2, min_value=0, max_value=20
             ),
         )
 
@@ -420,6 +465,8 @@ class YapStatsStore:
         self.timeout_tokens: dict[int, TimeoutPrizeToken] = {}
         self.six_seven_shields: dict[int, SixSevenShieldToken] = {}
         self.ai_usage: AIUsageState = AIUsageState()
+        self.vip_incidents: dict[int, list[dict[str, str | int]]] = {}
+        self.vip_catchphrase_count: dict[int, int] = {}
         self.load()
 
     def load(self) -> None:
@@ -489,6 +536,14 @@ class YapStatsStore:
                 )
             else:
                 self.ai_usage = AIUsageState()
+            self.vip_incidents = {
+                int(gid): list(items)
+                for gid, items in raw.get("vip_incidents", {}).items()
+                if isinstance(items, list)
+            }
+            self.vip_catchphrase_count = {
+                int(gid): int(count) for gid, count in raw.get("vip_catchphrase_count", {}).items()
+            }
         except Exception as exc:
             logger.warning("yap_stats.json-ის წაკითხვა ვერ მოხერხდა (%s) — იწყება სუფთა სტატისტიკით.", exc)
             self.daily = {}
@@ -499,6 +554,8 @@ class YapStatsStore:
             self.timeout_tokens = {}
             self.six_seven_shields = {}
             self.ai_usage = AIUsageState()
+            self.vip_incidents = {}
+            self.vip_catchphrase_count = {}
 
     def save(self) -> None:
         payload = {
@@ -526,6 +583,8 @@ class YapStatsStore:
                 str(gid): asdict(shield) for gid, shield in self.six_seven_shields.items()
             },
             "ai_usage": asdict(self.ai_usage),
+            "vip_incidents": {str(gid): items for gid, items in self.vip_incidents.items()},
+            "vip_catchphrase_count": {str(gid): count for gid, count in self.vip_catchphrase_count.items()},
         }
         tmp_path = self.path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -674,6 +733,31 @@ class YapStatsStore:
         self.save()
         return self.ai_usage
 
+    def add_vip_incident(self, guild_id: int, summary: str, reported_by: str, date_str: str) -> dict[str, str | int]:
+        incidents = self.vip_incidents.setdefault(guild_id, [])
+        next_id = (int(incidents[-1]["id"]) + 1) if incidents else 1
+        entry: dict[str, str | int] = {
+            "id": next_id,
+            "date": date_str,
+            "summary": summary.strip()[:300],
+            "reported_by": reported_by,
+        }
+        incidents.append(entry)
+        self.save()
+        return entry
+
+    def increment_vip_catchphrase(self, guild_id: int) -> int:
+        self.vip_catchphrase_count[guild_id] = self.vip_catchphrase_count.get(guild_id, 0) + 1
+        self.save()
+        return self.vip_catchphrase_count[guild_id]
+
+
+@dataclass
+class ActiveCaptcha:
+    user_id: int
+    spec: CaptchaSpec
+    timeout_task: Optional[asyncio.Task[None]] = None
+
 
 class YapLeaderboardBot(commands.Bot):
     def __init__(self, config: BotConfig) -> None:
@@ -713,6 +797,13 @@ class YapLeaderboardBot(commands.Bot):
         self.channel_context: dict[int, deque[dict[str, str]]] = {}
         self.last_ai_user_at: dict[int, datetime] = {}
 
+        # VIP target runtime state
+        self.active_captchas: dict[tuple[int, int], ActiveCaptcha] = {}
+        self.vip_last_message_at: dict[int, datetime] = {}
+        self.vip_last_reply_at: dict[int, datetime] = {}
+        self.vip_last_reaction_at: dict[int, datetime] = {}
+        self.vip_captcha_daily_count: dict[int, tuple[str, int]] = {}
+
     async def setup_hook(self) -> None:
         self._scheduler_task = asyncio.create_task(self._daily_announce_worker())
         if self.config.random_features_enabled:
@@ -726,6 +817,10 @@ class YapLeaderboardBot(commands.Bot):
                     await task
                 except asyncio.CancelledError:
                     pass
+        for active in list(self.active_captchas.values()):
+            if active.timeout_task is not None and not active.timeout_task.done():
+                active.timeout_task.cancel()
+        self.active_captchas.clear()
         await self.deepseek.close()
         self.store.save()
         await super().close()
@@ -823,12 +918,36 @@ class YapLeaderboardBot(commands.Bot):
             except discord.HTTPException as exc:
                 logger.warning("6-7 პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
 
-        handled_direct_ai = False
-        if not triggered_six_seven and self._is_direct_bot_interaction(message):
-            prompt_text = self._strip_bot_mention(message.content)
-            handled_direct_ai = await self.handle_direct_ai_reply(message, prompt_text, now=now)
+        is_vip = self.is_vip_target(message.author.id)
+        prev_vip_seen = self.vip_last_message_at.get(guild_id) if is_vip else None
+        if is_vip:
+            self.vip_last_message_at[guild_id] = now
 
-        if self.config.random_features_enabled and not handled_direct_ai:
+        handled_special = False
+
+        # VIP active CAPTCHA answer check (highest priority after 6-7)
+        if not triggered_six_seven and is_vip:
+            handled_special = await self.resolve_vip_captcha_if_active(message)
+
+        # VIP signature catchphrase ("ვის არ მოსვლია")
+        if not triggered_six_seven and not handled_special and is_vip and VIS_AR_MOSVLIA_RE.search(message.content):
+            handled_special = await self.handle_vip_catchphrase(message, now=now)
+
+        # Direct @bot mention or reply-to-bot AI chat
+        if not triggered_six_seven and not handled_special and self._is_direct_bot_interaction(message):
+            prompt_text = self._strip_bot_mention(message.content)
+            handled_special = await self.handle_direct_ai_reply(message, prompt_text, now=now)
+
+        # VIP specialized mechanics (Entrance Alert, Tech Triggers, CAPTCHA, AI Detector, Crash Logs, Anti-Purist AI)
+        if not triggered_six_seven and not handled_special and is_vip and self.config.random_features_enabled:
+            handled_special = await self.maybe_handle_vip_message(
+                message=message,
+                msg_chars=msg_chars,
+                prev_vip_seen=prev_vip_seen,
+                now=now,
+            )
+
+        if self.config.random_features_enabled and not handled_special and not is_vip:
             await self.maybe_handle_random_reply_and_reaction(
                 message=message,
                 msg_chars=msg_chars,
@@ -841,6 +960,248 @@ class YapLeaderboardBot(commands.Bot):
             role="user",
             content=f"{message.author.display_name}: {message.content[:280]}",
         )
+
+    def is_vip_target(self, user_id: int) -> bool:
+        return self.config.vip_target_user_id is not None and user_id == self.config.vip_target_user_id
+
+    def vip_watermark(self, user_id: int) -> str:
+        if not self.is_vip_target(user_id):
+            return ""
+        return "\n\n" + self.picker.pick("vip_watermark", VIP_COMMAND_WATERMARKS)
+
+    async def launch_vip_captcha(
+        self,
+        channel: discord.abc.Messageable,
+        guild_id: int,
+        channel_id: int,
+        target_user_id: int,
+        now: Optional[datetime] = None,
+        spec: Optional[CaptchaSpec] = None,
+        reply_to: Optional[discord.Message] = None,
+        timeout_seconds: float = 120.0,
+    ) -> CaptchaSpec:
+        now = now or datetime.now(self.tz)
+        key = (guild_id, channel_id)
+        old = self.active_captchas.pop(key, None)
+        if old is not None and old.timeout_task is not None and not old.timeout_task.done():
+            old.timeout_task.cancel()
+
+        if spec is None:
+            idx_str = self.picker.pick("vip_captcha", [str(i) for i in range(len(CAPTCHA_SPECS))])
+            spec = CAPTCHA_SPECS[int(idx_str)]
+
+        prompt = (
+            f"🤖 **[LMArena Human Verification]**\n"
+            f"<@{target_user_id}>, დაფიქსირდა ბოტის მსგავსი აქტივობა! დაადასტურე რომ ადამიანი ხარ (გაქვს 2 წუთი):\n"
+            f"👉 {spec.question}"
+        )
+        allowed = discord.AllowedMentions(users=[discord.Object(id=target_user_id)])
+        try:
+            if reply_to is not None:
+                await reply_to.reply(prompt, mention_author=True, allowed_mentions=allowed)
+            else:
+                await channel.send(prompt, allowed_mentions=allowed)
+        except discord.HTTPException as exc:
+            logger.warning("VIP CAPTCHA-ს გაგზავნა ვერ მოხერხდა: %s", exc)
+            return spec
+
+        async def _expire_captcha() -> None:
+            try:
+                await asyncio.sleep(timeout_seconds)
+            except asyncio.CancelledError:
+                return
+            current = self.active_captchas.get(key)
+            if current is None or current.spec is not spec:
+                return
+            self.active_captchas.pop(key, None)
+            try:
+                await channel.send(
+                    f"⏰ **CAPTCHA ვადა ამოიწურა!** <@{target_user_id}> ვერ დაამტკიცა ადამიანობა — "
+                    f"სტატუსი: **Confirmed LMArena Bot** 🤖 *(ვის არ მოსვლია)*",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                pass
+
+        task: Optional[asyncio.Task[None]] = None
+        if timeout_seconds > 0:
+            task = asyncio.create_task(_expire_captcha())
+        self.active_captchas[key] = ActiveCaptcha(user_id=target_user_id, spec=spec, timeout_task=task)
+        return spec
+
+    async def resolve_vip_captcha_if_active(self, message: discord.Message) -> bool:
+        assert message.guild is not None
+        key = (message.guild.id, message.channel.id)
+        active = self.active_captchas.get(key)
+        if active is None or active.user_id != message.author.id:
+            return False
+
+        self.active_captchas.pop(key, None)
+        if active.timeout_task is not None and not active.timeout_task.done():
+            active.timeout_task.cancel()
+
+        passed = check_captcha_answer(active.spec, message.content)
+        reply_text = active.spec.success_reply if passed else active.spec.fail_reply
+        try:
+            await message.reply(reply_text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            logger.warning("CAPTCHA პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
+        return True
+
+    async def handle_vip_catchphrase(self, message: discord.Message, now: datetime) -> bool:
+        assert message.guild is not None
+        guild_id = message.guild.id
+        count = self.store.increment_vip_catchphrase(guild_id)
+        date_str = now.strftime("%Y-%m-%d")
+        incident = self.store.add_vip_incident(
+            guild_id=guild_id,
+            summary=f"თვითონ თქვა „ვის არ მოსვლია“ (მესიჯი: {message.content[:120]})",
+            reported_by=message.author.display_name,
+            date_str=date_str,
+        )
+        reply_text = self.picker.pick("vip_catchphrase", VIS_AR_MOSVLIA_REPLIES).format(count=count)
+        report = format_incident_report(
+            incident_id=int(incident["id"]),
+            summary=str(incident["summary"]),
+            reported_by=str(incident["reported_by"]),
+            date_str=date_str,
+        )
+        try:
+            await message.reply(f"{reply_text}\n\n{report}", mention_author=False)
+        except discord.HTTPException as exc:
+            logger.warning("VIP catchphrase პასუხი ვერ გაიგზავნა: %s", exc)
+        return True
+
+    def _can_trigger_daily_captcha(self, guild_id: int, now: datetime) -> bool:
+        if self.config.vip_captcha_daily_max <= 0:
+            return False
+        today = now.strftime("%Y-%m-%d")
+        rec = self.vip_captcha_daily_count.get(guild_id)
+        if rec is None or rec[0] != today:
+            return True
+        return rec[1] < self.config.vip_captcha_daily_max
+
+    def _record_daily_captcha(self, guild_id: int, now: datetime) -> None:
+        today = now.strftime("%Y-%m-%d")
+        rec = self.vip_captcha_daily_count.get(guild_id)
+        count = 1 if (rec is None or rec[0] != today) else rec[1] + 1
+        self.vip_captcha_daily_count[guild_id] = (today, count)
+
+    async def maybe_handle_vip_message(
+        self,
+        message: discord.Message,
+        msg_chars: int,
+        prev_vip_seen: Optional[datetime],
+        now: datetime,
+    ) -> bool:
+        assert message.guild is not None
+        guild_id = message.guild.id
+
+        # 1. Silent VIP emoji reaction (higher chance, shorter cooldown)
+        if msg_chars > 0:
+            last_react = self.vip_last_reaction_at.get(guild_id)
+            react_cd = timedelta(minutes=self.config.vip_reaction_cooldown_minutes)
+            if (last_react is None or (now - last_react) >= react_cd) and (
+                random.random() < self.config.vip_reaction_chance
+            ):
+                emoji = self.picker.pick("vip_reaction", VIP_REACTION_EMOJIS)
+                try:
+                    await message.add_reaction(emoji)
+                    self.vip_last_reaction_at[guild_id] = now
+                except discord.HTTPException:
+                    pass
+
+        # 2. Entrance alert after 3+ hours of silence
+        if prev_vip_seen is not None and (now - prev_vip_seen) >= timedelta(hours=self.config.vip_entrance_hours):
+            entrance = self.picker.pick("vip_entrance", VIP_ENTRANCE_ALERTS).format(mention=message.author.mention)
+            self.vip_last_reply_at[guild_id] = now
+            try:
+                await message.reply(entrance, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                pass
+            return True
+
+        # 3. VIP reply cooldown check
+        last_reply = self.vip_last_reply_at.get(guild_id)
+        reply_cd = timedelta(minutes=self.config.vip_reply_cooldown_minutes)
+        if last_reply is not None and (now - last_reply) < reply_cd:
+            return False
+
+        cleaned = _strip_discord_noise(message.content).strip()
+        if not cleaned:
+            return False
+
+        # 3a. Personal Tech-Stack triggers (Go / Zig / CSS / JS / React / .NET / Python / AI / Square)
+        for idx, (pattern, replies) in enumerate(VIP_TECH_TRIGGERS):
+            if pattern.search(cleaned):
+                if random.random() < 0.75:
+                    self.vip_last_reply_at[guild_id] = now
+                    text = self.picker.pick(f"vip_tech_{idx}", replies)
+                    try:
+                        await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+                    except discord.HTTPException:
+                        pass
+                    return True
+                break
+
+        # 3b. Interactive LMArena Human CAPTCHA (up to 2/day)
+        if self._can_trigger_daily_captcha(guild_id, now) and random.random() < 0.15:
+            self.vip_last_reply_at[guild_id] = now
+            self._record_daily_captcha(guild_id, now)
+            await self.launch_vip_captcha(
+                channel=message.channel,
+                guild_id=guild_id,
+                channel_id=message.channel.id,
+                target_user_id=message.author.id,
+                now=now,
+                reply_to=message,
+            )
+            return True
+
+        # 3c. Fake AI Detector on longer/articulate messages (60+ chars)
+        if msg_chars >= 60 and random.random() < 0.25:
+            pct = round(random.uniform(89.3, 99.8), 1)
+            human_pct = round(100.0 - pct, 1)
+            text = self.picker.pick("vip_ai_detector", VIP_AI_DETECTOR_TEMPLATES).format(
+                pct=pct,
+                human_pct=human_pct,
+            )
+            self.vip_last_reply_at[guild_id] = now
+            try:
+                await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                pass
+            return True
+
+        # 3d. Crash Log / Compiler Error OR Anti-Purist DeepSeek roast
+        roll = random.random()
+        if roll < 0.25:
+            text = self.picker.pick("vip_crash_log", VIP_CRASH_LOGS)
+            self.vip_last_reply_at[guild_id] = now
+            try:
+                await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                pass
+            return True
+
+        if msg_chars >= 12 and self.deepseek.is_configured and roll < 0.55:
+            ai_text, _ = await self.generate_ai_reply(
+                channel_id=message.channel.id,
+                prompt_text=f"{message.author.display_name}: {message.content}",
+                mode="roast",
+                now=now,
+                max_tokens_override=100,
+                system_prompt_override=VIP_ANTI_PURIST_SYSTEM_PROMPT,
+            )
+            if ai_text is not None:
+                self.vip_last_reply_at[guild_id] = now
+                try:
+                    await message.reply(ai_text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    pass
+                return True
+
+        return False
 
     def _append_channel_context(self, channel_id: int, role: str, content: str) -> None:
         max_ctx = self.config.deepseek_context_messages
@@ -874,6 +1235,7 @@ class YapLeaderboardBot(commands.Bot):
         mode: str = "chat",
         now: Optional[datetime] = None,
         max_tokens_override: Optional[int] = None,
+        system_prompt_override: Optional[str] = None,
     ) -> tuple[Optional[str], Optional[str]]:
         """Generates a DeepSeek reply while enforcing strict daily/monthly token limits.
 
@@ -898,6 +1260,7 @@ class YapLeaderboardBot(commands.Bot):
                 context_messages=context_snapshot,
                 mode=mode,
                 max_tokens_override=max_tokens_override,
+                system_prompt_override=system_prompt_override,
             )
             if result is None:
                 return None, "DeepSeek API დროებით მიუწვდომელია."
@@ -933,6 +1296,9 @@ class YapLeaderboardBot(commands.Bot):
             else f"{message.author.display_name}-მ უბრალოდ დაგთაგა და არაფერი მოგწერა."
         )
 
+        sys_prompt = VIP_ANTI_PURIST_SYSTEM_PROMPT if self.is_vip_target(message.author.id) else None
+        watermark = self.vip_watermark(message.author.id)
+
         reply_text: Optional[str] = None
         err_reason: Optional[str] = None
         try:
@@ -942,6 +1308,7 @@ class YapLeaderboardBot(commands.Bot):
                     prompt_text=final_prompt,
                     mode="chat",
                     now=now,
+                    system_prompt_override=sys_prompt,
                 )
         except (TypeError, AttributeError, discord.HTTPException):
             reply_text, err_reason = await self.generate_ai_reply(
@@ -949,12 +1316,13 @@ class YapLeaderboardBot(commands.Bot):
                 prompt_text=final_prompt,
                 mode="chat",
                 now=now,
+                system_prompt_override=sys_prompt,
             )
 
         if reply_text is not None:
             try:
                 await message.reply(
-                    reply_text,
+                    reply_text + watermark,
                     mention_author=False,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -1491,10 +1859,11 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             if len(top) >= 10:
                 break
 
+        watermark = bot.vip_watermark(ctx.author.id)
         if not top:
             await ctx.send(
                 f"🤫 დღეს ჯერჯერობით არავინ yap-ავს.\n"
-                f"⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}",
+                f"⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}{watermark}",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -1507,7 +1876,7 @@ def register_commands(bot: YapLeaderboardBot) -> None:
                 f"(ყველაზე გრძელი მესიჯი: `{stats.longest_message}`, მესიჯები: {stats.messages})"
             )
         lines.append(
-            f"\n⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}"
+            f"\n⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}{watermark}"
         )
         await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
@@ -1516,9 +1885,10 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         if ctx.guild is None:
             return
 
+        watermark = bot.vip_watermark(ctx.author.id)
         guild_wins = bot.store.wins.get(ctx.guild.id, {})
         if not guild_wins:
-            await ctx.send("👑 ჯერ არცერთი დღის Top Yapper არ გამოვლენილა.")
+            await ctx.send(f"👑 ჯერ არცერთი დღის Top Yapper არ გამოვლენილა.{watermark}")
             return
 
         top = sorted(guild_wins.items(), key=lambda item: item[1], reverse=True)[:10]
@@ -1526,7 +1896,7 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         for idx, (uid, count) in enumerate(top, start=1):
             prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
             lines.append(f"{prefix} <@{uid}> — **{count}** მოგება")
-        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send("\n".join(lines) + watermark, allowed_mentions=discord.AllowedMentions.none())
 
     @bot.command(name="67", aliases=["sixseven", "67board"])
     async def six_seven_board(ctx: commands.Context[YapLeaderboardBot]) -> None:
@@ -1559,11 +1929,12 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         guild_daily = sum(count for _, count in eligible)
         guild_total = sum(total_map.values())
 
+        watermark = bot.vip_watermark(ctx.author.id)
         if not top:
             total_note = f" *(სულ ისტორიაში: {guild_total}-ჯერ — ნახე `!67all`)*" if guild_total > 0 else ""
             await ctx.send(
                 f"🤷‍♂️ დღეს ჯერ არავის გამოუყენებია **6-7**.{total_note}\n"
-                f"⏰ დღის 6-7 ლიდერი გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{shield_line}",
+                f"⏰ დღის 6-7 ლიდერი გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{shield_line}{watermark}",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -1576,7 +1947,7 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             user_all = total_map.get(uid, count)
             lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ** *(სულ: {user_all})*")
         lines.append(
-            f"\n⏰ დღის 6-7 ლიდერი გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{shield_line}"
+            f"\n⏰ დღის 6-7 ლიდერი გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{shield_line}{watermark}"
         )
         await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
@@ -1585,9 +1956,10 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         if ctx.guild is None:
             return
 
+        watermark = bot.vip_watermark(ctx.author.id)
         total_map = bot.store.six_seven_total.get(ctx.guild.id, {})
         if not total_map:
-            await ctx.send("🤷‍♂️ ჯერ არავის გამოუყენებია **6-7** ამ სერვერზე.")
+            await ctx.send(f"🤷‍♂️ ჯერ არავის გამოუყენებია **6-7** ამ სერვერზე.{watermark}")
             return
 
         guild_total = sum(total_map.values())
@@ -1596,7 +1968,7 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         for idx, (uid, count) in enumerate(top, start=1):
             prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
             lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ**")
-        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send("\n".join(lines) + watermark, allowed_mentions=discord.AllowedMentions.none())
 
     @bot.command(name="timeout", aliases=["to"])
     async def prize_timeout(
@@ -1763,12 +2135,101 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         status = f"ჩართულია ✅ (`{bot.config.deepseek_model}`)" if bot.deepseek.is_configured else "გამორთულია ❌ (`DEEPSEEK_API_KEY` ცარიელია)"
         daily_lim = f"{bot.config.deepseek_daily_token_limit:,}" if bot.config.deepseek_daily_token_limit > 0 else "ულიმიტო"
         monthly_lim = f"{bot.config.deepseek_monthly_token_limit:,}" if bot.config.deepseek_monthly_token_limit > 0 else "ულიმიტო"
+        watermark = bot.vip_watermark(ctx.author.id)
         await ctx.send(
             f"🤖 **DeepSeek AI სტატუსი:** {status}\n"
             f"📅 **დღეს ({u.day}):** `{u.day_tokens:,}` / `{daily_lim}` ტოკენი ({u.day_requests} მოთხოვნა)\n"
             f"🗓️ **თვეში ({u.month}):** `{u.month_tokens:,}` / `{monthly_lim}` ტოკენი ({u.month_requests} მოთხოვნა)\n"
-            f"🔒 **მაქს. პასუხი:** `{bot.config.deepseek_max_output_tokens}` ტოკენი | **სულ ისტორიაში:** `{u.total_tokens:,}` ტოკენი"
+            f"🔒 **მაქს. პასუხი:** `{bot.config.deepseek_max_output_tokens}` ტოკენი | **სულ ისტორიაში:** `{u.total_tokens:,}` ტოკენი{watermark}"
         )
+
+    @bot.command(name="incident")
+    async def log_incident(ctx: commands.Context[YapLeaderboardBot], *, summary: str = "") -> None:
+        if ctx.guild is None:
+            return
+        if not summary.strip():
+            await ctx.send("ℹ️ გამოყენება: `!incident <რა დაემართა>` (მაგ. `!incident კვადრატის ფართობი ვერ დათვალა`)")
+            return
+        now = datetime.now(bot.tz)
+        date_str = now.strftime("%Y-%m-%d")
+        entry = bot.store.add_vip_incident(
+            guild_id=ctx.guild.id,
+            summary=summary.strip(),
+            reported_by=ctx.author.display_name,
+            date_str=date_str,
+        )
+        report = format_incident_report(
+            incident_id=int(entry["id"]),
+            summary=str(entry["summary"]),
+            reported_by=str(entry["reported_by"]),
+            date_str=date_str,
+        )
+        await ctx.send(report + bot.vip_watermark(ctx.author.id), allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.command(name="incidents")
+    async def list_incidents(ctx: commands.Context[YapLeaderboardBot]) -> None:
+        if ctx.guild is None:
+            return
+        incidents = bot.store.vip_incidents.get(ctx.guild.id, [])
+        catch_count = bot.store.vip_catchphrase_count.get(ctx.guild.id, 0)
+        watermark = bot.vip_watermark(ctx.author.id)
+        if not incidents and catch_count == 0:
+            await ctx.send(f"📋 ჯერ არცერთი Post-Mortem ინციდენტი არ დაფიქსირებულა.{watermark}")
+            return
+
+        lines = [
+            f"📋 **Post-Mortem ინციდენტების არქივი** (სულ: **{len(incidents)}** | *„ვის არ მოსვლია“*: **{catch_count}-ჯერ**):"
+        ]
+        for item in incidents[-10:]:
+            lines.append(f"`#{item['id']}` [{item['date']}] **{item['summary']}** *(ჩაწერა: {item['reported_by']})*")
+        await ctx.send("\n".join(lines) + watermark, allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.command(name="viptest")
+    @commands.has_permissions(administrator=True)
+    async def vip_test(ctx: commands.Context[YapLeaderboardBot], mode: str = "") -> None:
+        if ctx.guild is None:
+            return
+        target_id = bot.config.vip_target_user_id or ctx.author.id
+        m = mode.strip().lower()
+        if m == "captcha":
+            await bot.launch_vip_captcha(
+                channel=ctx.channel,
+                guild_id=ctx.guild.id,
+                channel_id=ctx.channel.id,
+                target_user_id=target_id,
+            )
+        elif m == "crash":
+            await ctx.send(bot.picker.pick("vip_crash_log", VIP_CRASH_LOGS))
+        elif m == "detector":
+            pct = round(random.uniform(89.3, 99.8), 1)
+            await ctx.send(
+                bot.picker.pick("vip_ai_detector", VIP_AI_DETECTOR_TEMPLATES).format(
+                    pct=pct,
+                    human_pct=round(100.0 - pct, 1),
+                )
+            )
+        elif m == "entrance":
+            await ctx.send(
+                bot.picker.pick("vip_entrance", VIP_ENTRANCE_ALERTS).format(mention=f"<@{target_id}>"),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        elif m == "tech":
+            _, replies = random.choice(VIP_TECH_TRIGGERS)
+            await ctx.send(random.choice(replies))
+        elif m == "watermark":
+            await ctx.send(bot.picker.pick("vip_watermark", VIP_COMMAND_WATERMARKS))
+        elif m == "ai":
+            text, err = await bot.generate_ai_reply(
+                channel_id=ctx.channel.id,
+                prompt_text="Go და Zig ჯობია ყველაფერს, CSS და Python ნაგავია.",
+                mode="roast",
+                system_prompt_override=VIP_ANTI_PURIST_SYSTEM_PROMPT,
+            )
+            await ctx.send(text or f"❌ {err}", allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await ctx.send(
+                "ℹ️ კატეგორიები: `!viptest [captcha | crash | detector | entrance | tech | watermark | ai]`"
+            )
 
     @bot.command(name="yapnow")
     @commands.has_permissions(administrator=True)

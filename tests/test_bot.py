@@ -18,6 +18,7 @@ if str(ROOT_DIR) not in sys.path:
 import bot as bot_mod
 import deepseek_client as ds_mod
 import random_templates as tpl_mod
+import special_target as vip_mod
 
 
 def make_member(
@@ -715,6 +716,147 @@ class TestDeepSeekIntegration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn(res3, tpl_mod.GENERAL_ROAST_REPLIES)
             b.deepseek.generate_reply.assert_not_awaited()
+
+
+class TestVIPTargetMechanics(unittest.IsolatedAsyncioTestCase):
+    def test_captcha_answer_matching_and_tech_triggers(self) -> None:
+        sq_spec = vip_mod.CAPTCHA_SPECS[0]  # side=5 -> 25
+        self.assertTrue(vip_mod.check_captcha_answer(sq_spec, "25"))
+        self.assertTrue(vip_mod.check_captcha_answer(sq_spec, "25-ია ძმაო"))
+        self.assertFalse(vip_mod.check_captcha_answer(sq_spec, "10"))
+
+        css_spec = [s for s in vip_mod.CAPTCHA_SPECS if s.is_css_troll][0]
+        self.assertTrue(vip_mod.check_captcha_answer(css_spec, "display: flex"))
+        self.assertIn("Safari", css_spec.success_reply)
+
+        # Every tech stack keyword hits its trigger
+        samples = ("golang", "zig", "css flex", "react todo", ".net c#", "python", "lmarena", "კვადრატის ფართობი")
+        for sample in samples:
+            with self.subTest(sample=sample):
+                matched = any(p.search(sample) for p, _ in vip_mod.VIP_TECH_TRIGGERS)
+                self.assertTrue(matched, f"Expected VIP tech trigger for {sample!r}")
+
+    async def test_vip_captcha_catchphrase_incidents_watermark_entrance_and_ai_prompt(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            stats_path = td_path / "yap_stats.json"
+            cfg = bot_mod.BotConfig(
+                token="dummy",
+                announce_hour=23,
+                announce_minute=59,
+                timezone="Asia/Tbilisi",
+                yap_min_chars=1,
+                ignore_user_ids=set(),
+                six_seven_hater_ids={382832082851725312},
+                announce_channel_id=None,
+                random_features_enabled=True,
+                deepseek_api_key="sk-test",
+                vip_target_user_id=382832082851725312,
+                vip_reply_cooldown_minutes=0,
+                vip_entrance_hours=3,
+                vip_reaction_chance=0.0,
+            )
+            b = bot_mod.YapLeaderboardBot(cfg)
+            b.store = bot_mod.YapStatsStore(path=stats_path, history_dir=td_path / "stats_history")
+            bot_mod.register_commands(b)
+            b.get_context = AsyncMock(return_value=MagicMock(valid=False))
+            b.deepseek.generate_reply = AsyncMock(
+                return_value=ds_mod.DeepSeekResult(
+                    text="Python და CSS მაგარია 🐍🎨",
+                    prompt_tokens=100,
+                    completion_tokens=40,
+                    total_tokens=140,
+                )
+            )
+
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 1
+            guild.name = "Friends"
+            guild.owner_id = 500
+            chan = MagicMock(spec=discord.TextChannel)
+            chan.id = 777
+            chan.send = AsyncMock()
+
+            vip = make_member(382832082851725312, display_name="ZigKing")
+            normal = make_member(101, display_name="NormalUser")
+
+            # 1. Watermark only appears for VIP, not for normal users
+            self.assertTrue(b.vip_watermark(vip.id).startswith("\n\n"))
+            self.assertEqual(b.vip_watermark(normal.id), "")
+
+            # 2. Interactive CAPTCHA pass & fail
+            spec_sq = vip_mod.CAPTCHA_SPECS[0]  # 5x5 = 25
+            await b.launch_vip_captcha(
+                channel=chan,
+                guild_id=1,
+                channel_id=777,
+                target_user_id=vip.id,
+                spec=spec_sq,
+                timeout_seconds=0,
+            )
+            m_ans = make_message(vip, guild, chan, "25")
+            resolved = await b.resolve_vip_captcha_if_active(m_ans)
+            self.assertTrue(resolved)
+            self.assertIn("Verification Passed", m_ans.reply.call_args.args[0])
+            self.assertEqual(b.active_captchas, {})
+
+            # Wrong answer
+            await b.launch_vip_captcha(
+                channel=chan,
+                guild_id=1,
+                channel_id=777,
+                target_user_id=vip.id,
+                spec=spec_sq,
+                timeout_seconds=0,
+            )
+            m_wrong = make_message(vip, guild, chan, "999")
+            await b.resolve_vip_captcha_if_active(m_wrong)
+            self.assertIn("CAPTCHA ჩაიჭრა", m_wrong.reply.call_args.args[0])
+
+            # 3. Catchphrase "ვის არ მოსვლია" increments counter & logs Incident Report persistently
+            t0 = datetime(2026, 12, 21, 15, 0, tzinfo=tz)
+            m_catch = make_message(vip, guild, chan, "კაი ახლა, ვის არ მოსვლია ეგ")
+            await b.handle_vip_catchphrase(m_catch, now=t0)
+            m_catch.reply.assert_awaited_once()
+            self.assertIn("INCIDENT REPORT #1", m_catch.reply.call_args.args[0])
+
+            reloaded = bot_mod.YapStatsStore(path=stats_path, history_dir=td_path / "stats_history")
+            self.assertEqual(reloaded.vip_catchphrase_count[1], 1)
+            self.assertEqual(len(reloaded.vip_incidents[1]), 1)
+            b.store = reloaded
+
+            # 4. !incident and !incidents commands
+            inc_cmd = b.get_command("incident")
+            incs_cmd = b.get_command("incidents")
+            ctx_inc = MagicMock(guild=guild, author=normal, send=AsyncMock())
+            await inc_cmd.callback(ctx_inc, summary="CSS-ში div ვერ გააცენტრა")
+            self.assertIn("INCIDENT REPORT #2", ctx_inc.send.call_args.args[0])
+
+            ctx_inc.send.reset_mock()
+            await incs_cmd.callback(ctx_inc)
+            self.assertIn("#1", ctx_inc.send.call_args.args[0])
+            self.assertIn("#2", ctx_inc.send.call_args.args[0])
+
+            # 5. Entrance Alert after 4 hours silence
+            m_ret = make_message(vip, guild, chan, "სალამი")
+            handled = await b.maybe_handle_vip_message(
+                m_ret,
+                msg_chars=6,
+                prev_vip_seen=t0,
+                now=t0 + timedelta(hours=4),
+            )
+            self.assertTrue(handled)
+            m_ret.reply.assert_awaited_once()
+
+            # 6. Direct AI reply to VIP uses Anti-Purist System Prompt + appends Watermark!
+            m_ai = make_message(vip, guild, chan, "Python ნაგავია")
+            await b.handle_direct_ai_reply(m_ai, "Python ნაგავია", now=t0 + timedelta(hours=5))
+            call_kwargs = b.deepseek.generate_reply.call_args.kwargs
+            self.assertEqual(call_kwargs["system_prompt_override"], vip_mod.VIP_ANTI_PURIST_SYSTEM_PROMPT)
+            ai_sent = m_ai.reply.call_args.args[0]
+            self.assertIn("Python და CSS მაგარია", ai_sent)
+            self.assertIn("\n\n", ai_sent)  # Watermark appended!
 
 
 if __name__ == "__main__":

@@ -127,11 +127,13 @@ class DeepSeekClient:
         context_messages: Sequence[dict[str, str]] = (),
         mode: str = "chat",
         max_tokens_override: Optional[int] = None,
+        system_prompt_override: Optional[str] = None,
     ) -> Optional[DeepSeekResult]:
         if not self.is_configured:
             return None
 
-        messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        system_prompt = system_prompt_override or SYSTEM_PROMPT
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
         for item in context_messages:
             role = item.get("role", "user")
             content = item.get("content", "").strip()
