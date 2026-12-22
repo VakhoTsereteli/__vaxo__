@@ -25,6 +25,27 @@ SYSTEM_PROMPT = (
 
 MASS_MENTION_RE = re.compile(r"@(everyone|here)", re.IGNORECASE)
 
+GIF_QUERY_SYSTEM_PROMPT = (
+    "You pick a funny, thematic reaction GIF search query for a friend-group Discord chat. "
+    "Read the recent messages and reply with ONLY a short English GIF search phrase (2 to 4 words, "
+    "like 'suspicious side eye', 'dramatic facepalm', 'cat staring blankly', 'mind blown', 'typing furiously'). "
+    "Do NOT explain, do NOT add quotes, punctuation, or emojis. "
+    "If the message is completely bland or no reaction GIF fits well, reply with exactly: NONE"
+)
+
+_GIF_QUERY_CLEAN_RE = re.compile(r"[^a-zA-Z0-9\s\-]")
+
+
+def clean_gif_query(raw: str) -> Optional[str]:
+    first_line = raw.strip().splitlines()[0] if raw.strip() else ""
+    cleaned = _GIF_QUERY_CLEAN_RE.sub(" ", first_line)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned or cleaned.upper() in {"NONE", "NO", "NULL", "N A", "NA"}:
+        return None
+    words = cleaned.split()[:5]
+    result = " ".join(words)[:45].strip()
+    return result or None
+
 
 def sanitize_ai_output(text: str, max_chars: int = 1200) -> str:
     cleaned = MASS_MENTION_RE.sub(lambda m: f"@\u200b{m.group(1)}", text).strip()
@@ -198,6 +219,77 @@ class DeepSeekClient:
 
         return DeepSeekResult(
             text=text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+        )
+
+    async def generate_gif_query(
+        self,
+        prompt_text: str,
+        context_messages: Sequence[dict[str, str]] = (),
+        allow_none: bool = True,
+        persona_hint: str = "",
+    ) -> Optional[DeepSeekResult]:
+        """Asks DeepSeek for a short English reaction GIF search phrase (2-4 words)."""
+        if not self.is_configured:
+            return None
+
+        system_content = GIF_QUERY_SYSTEM_PROMPT
+        if not allow_none:
+            system_content = system_content.replace(
+                "If the message is completely bland or no reaction GIF fits well, reply with exactly: NONE",
+                "Always output a fitting 2 to 4 word English reaction GIF search phrase.",
+            )
+        if persona_hint:
+            system_content = f"{system_content} Extra context: {persona_hint}"
+
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
+        for item in context_messages[-4:]:
+            content = item.get("content", "").strip()
+            if content:
+                messages.append({"role": item.get("role", "user"), "content": content[:200]})
+        messages.append({"role": "user", "content": prompt_text[:350]})
+
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": 20,
+            "temperature": 0.7,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        try:
+            session = await self._get_session()
+            async with session.post(self.endpoint, json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    logger.warning("DeepSeek GIF query HTTP %d: %s", resp.status, body[:200])
+                    return None
+                data = await resp.json()
+        except Exception as exc:
+            logger.warning("DeepSeek GIF query მოთხოვნა ვერ შესრულდა: %s", exc)
+            return None
+
+        try:
+            raw_content = str(data["choices"][0]["message"]["content"] or "")
+        except (KeyError, IndexError, TypeError):
+            return None
+
+        usage = data.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+        if total_tokens <= 0:
+            est_chars = sum(len(m["content"]) for m in messages) + len(raw_content)
+            total_tokens = max(1, est_chars // 2)
+
+        query = clean_gif_query(raw_content)
+        return DeepSeekResult(
+            text=query or "",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,

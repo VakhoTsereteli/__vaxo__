@@ -23,6 +23,7 @@ from deepseek_client import (
     DEFAULT_DEEPSEEK_MODEL,
     DeepSeekClient,
 )
+from gif_client import GifSearchClient
 from random_templates import (
     DAILY_DEBATE_QUESTIONS,
     DEAD_CHAT_MESSAGES,
@@ -188,6 +189,11 @@ class BotConfig:
     vip_reaction_chance: float = 0.25
     vip_reaction_cooldown_minutes: int = 3
     vip_captcha_daily_max: int = 2
+    giphy_api_key: str = ""
+    klipy_api_key: str = ""
+    ai_gif_enabled: bool = True
+    ai_gif_chance: float = 0.12
+    ai_gif_cooldown_minutes: int = 10
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -289,6 +295,15 @@ class BotConfig:
             ),
             vip_captcha_daily_max=_parse_int_range(
                 os.getenv("VIP_CAPTCHA_DAILY_MAX"), default=2, min_value=0, max_value=20
+            ),
+            giphy_api_key=(os.getenv("GIPHY_API_KEY") or "").strip(),
+            klipy_api_key=(os.getenv("KLIPY_API_KEY") or "").strip(),
+            ai_gif_enabled=_parse_bool(os.getenv("AI_GIF_ENABLED"), default=True),
+            ai_gif_chance=_parse_float_range(
+                os.getenv("AI_GIF_CHANCE"), default=0.12, min_value=0.0, max_value=1.0
+            ),
+            ai_gif_cooldown_minutes=_parse_int_range(
+                os.getenv("AI_GIF_COOLDOWN_MINUTES"), default=10, min_value=0, max_value=1440
             ),
         )
 
@@ -783,12 +798,17 @@ class YapLeaderboardBot(commands.Bot):
             base_url=config.deepseek_base_url,
             max_output_tokens=config.deepseek_max_output_tokens,
         )
+        self.gif_client = GifSearchClient(
+            giphy_api_key=config.giphy_api_key,
+            klipy_api_key=config.klipy_api_key,
+        )
         self._scheduler_task: Optional[asyncio.Task[None]] = None
         self._spontaneous_task: Optional[asyncio.Task[None]] = None
 
-        # Runtime state for random replies, reactions, AI context, and spontaneous messages
+        # Runtime state for random replies, reactions, AI context, GIFs, and spontaneous messages
         self.last_random_reply_at: dict[int, datetime] = {}
         self.last_random_reaction_at: dict[int, datetime] = {}
+        self.last_ai_gif_at: dict[int, datetime] = {}
         self.last_human_message_at: dict[int, datetime] = {}
         self.dead_chat_revived: dict[int, bool] = {}
         self.last_spontaneous_at: dict[int, datetime] = {}
@@ -822,6 +842,7 @@ class YapLeaderboardBot(commands.Bot):
                 active.timeout_task.cancel()
         self.active_captchas.clear()
         await self.deepseek.close()
+        await self.gif_client.close()
         self.store.save()
         await super().close()
 
@@ -846,6 +867,10 @@ class YapLeaderboardBot(commands.Bot):
             )
         else:
             logger.info("ℹ️ DEEPSEEK_API_KEY ცარიელია — AI პასუხები გამორთულია, მუშაობს მხოლოდ შაბლონები.")
+        if self.config.ai_gif_enabled and self.deepseek.is_configured and self.gif_client.is_configured:
+            logger.info("🎬 AI თემატური GIF-ები ჩართულია (%s).", self.gif_client.provider_name)
+        elif self.config.ai_gif_enabled:
+            logger.info("ℹ️ AI GIF-ებისთვის საჭიროა DEEPSEEK_API_KEY + GIPHY_API_KEY (ან KLIPY_API_KEY).")
 
     async def on_message(self, message: discord.Message) -> None:
         if (
@@ -948,10 +973,21 @@ class YapLeaderboardBot(commands.Bot):
             )
 
         if self.config.random_features_enabled and not handled_special and not is_vip:
-            await self.maybe_handle_random_reply_and_reaction(
+            replied_random = await self.maybe_handle_random_reply_and_reaction(
                 message=message,
                 msg_chars=msg_chars,
                 triggered_six_seven=triggered_six_seven,
+                now=now,
+            )
+            if replied_random is not None:
+                handled_special = True
+
+        # Guaranteed AI-only thematic GIF reaction (only if no text reply was already sent)
+        if not triggered_six_seven and not handled_special and self.config.ai_gif_enabled:
+            await self.maybe_send_ai_gif(
+                message=message,
+                msg_chars=msg_chars,
+                is_vip=is_vip,
                 now=now,
             )
 
@@ -1268,6 +1304,108 @@ class YapLeaderboardBot(commands.Bot):
             self.store.record_ai_usage(now=now, tokens_used=result.total_tokens)
             self._append_channel_context(channel_id=channel_id, role="assistant", content=result.text)
             return result.text, None
+
+    async def generate_thematic_gif(
+        self,
+        channel_id: int,
+        prompt_text: str,
+        now: Optional[datetime] = None,
+        allow_none: bool = True,
+        is_vip: bool = False,
+    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
+        """Generates a strictly AI-chosen thematic GIF URL.
+
+        Returns (gif_url, ai_query, error_reason). Never falls back to random non-AI GIFs.
+        """
+        if not self.deepseek.is_configured:
+            return None, None, "DEEPSEEK_API_KEY არ არის მითითებული."
+        if not self.gif_client.is_configured:
+            return None, None, "GIPHY_API_KEY (ან KLIPY_API_KEY) არ არის მითითებული .env-ში."
+
+        now = now or datetime.now(self.tz)
+        persona_hint = (
+            "The user is a Go/Zig backend purist who hates CSS, JS, Python, React, and AI, "
+            "got CAPTCHA-locked on LMArena, and sometimes forgets basic geometry."
+            if is_vip
+            else ""
+        )
+
+        async with self.ai_lock:
+            ok, reason = self.store.can_use_ai(
+                now=now,
+                daily_limit=self.config.deepseek_daily_token_limit,
+                monthly_limit=self.config.deepseek_monthly_token_limit,
+            )
+            if not ok:
+                return None, None, reason
+
+            context_snapshot = list(self.channel_context.get(channel_id, ()))
+            result = await self.deepseek.generate_gif_query(
+                prompt_text=prompt_text,
+                context_messages=context_snapshot,
+                allow_none=allow_none,
+                persona_hint=persona_hint,
+            )
+            if result is None:
+                return None, None, "DeepSeek API დროებით მიუწვდომელია."
+
+            self.store.record_ai_usage(now=now, tokens_used=result.total_tokens)
+
+        query = result.text.strip()
+        if not query:
+            return None, None, None
+
+        gif_url = await self.gif_client.search_gif(query)
+        if not gif_url:
+            return None, query, f"GIF ვერ მოიძებნა ფრაზაზე `{query}`."
+        return gif_url, query, None
+
+    async def maybe_send_ai_gif(
+        self,
+        message: discord.Message,
+        msg_chars: int,
+        is_vip: bool = False,
+        now: Optional[datetime] = None,
+    ) -> Optional[str]:
+        assert message.guild is not None
+        if not (self.config.ai_gif_enabled and self.deepseek.is_configured and self.gif_client.is_configured):
+            return None
+        if msg_chars < 12:
+            return None
+
+        now = now or datetime.now(self.tz)
+        guild_id = message.guild.id
+        cooldown_mins = (
+            max(1, self.config.ai_gif_cooldown_minutes // 2)
+            if is_vip and self.config.ai_gif_cooldown_minutes > 0
+            else self.config.ai_gif_cooldown_minutes
+        )
+        last_gif = self.last_ai_gif_at.get(guild_id)
+        if last_gif is not None and (now - last_gif) < timedelta(minutes=cooldown_mins):
+            return None
+
+        chance = max(self.config.ai_gif_chance, 0.20) if is_vip else self.config.ai_gif_chance
+        if random.random() >= chance:
+            return None
+
+        gif_url, query, _ = await self.generate_thematic_gif(
+            channel_id=message.channel.id,
+            prompt_text=f"{message.author.display_name}: {message.content}",
+            now=now,
+            allow_none=True,
+            is_vip=is_vip,
+        )
+        if not gif_url:
+            return None
+
+        self.last_ai_gif_at[guild_id] = now
+        logger.info("🎬 [%s] AI GIF გაიგზავნა (query=%r)", message.guild.name, query)
+        try:
+            await message.reply(gif_url, mention_author=False)
+        except discord.HTTPException as exc:
+            logger.warning("AI GIF-ის გაგზავნა ვერ მოხერხდა: %s", exc)
+            return None
+        return gif_url
 
     async def handle_direct_ai_reply(
         self,
@@ -2126,6 +2264,36 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             return
         await bot.handle_direct_ai_reply(ctx.message, question.strip())
 
+    @bot.command(name="gif")
+    async def send_ai_gif(ctx: commands.Context[YapLeaderboardBot], *, topic: str = "") -> None:
+        if ctx.guild is None:
+            return
+        now = datetime.now(bot.tz)
+        last_user = bot.last_ai_user_at.get(ctx.author.id)
+        user_cd = timedelta(seconds=bot.config.deepseek_user_cooldown_seconds)
+        if last_user is not None and (now - last_user) < user_cd:
+            return
+        bot.last_ai_user_at[ctx.author.id] = now
+
+        prompt_text = (
+            f"{ctx.author.display_name} wants a reaction GIF for: {topic.strip()}"
+            if topic.strip()
+            else f"{ctx.author.display_name} wants a funny reaction GIF matching the recent chat conversation."
+        )
+        gif_url, _, err = await bot.generate_thematic_gif(
+            channel_id=ctx.channel.id,
+            prompt_text=prompt_text,
+            now=now,
+            allow_none=False,
+            is_vip=bot.is_vip_target(ctx.author.id),
+        )
+        if gif_url:
+            await ctx.send(gif_url)
+        elif err:
+            await ctx.send(f"❌ {err}")
+        else:
+            await ctx.send("🤷‍♂️ ამ თემაზე შესაბამისი GIF ვერ შეირჩა.")
+
     @bot.command(name="aiusage", aliases=["aistats", "aitokens"])
     async def ai_usage(ctx: commands.Context[YapLeaderboardBot]) -> None:
         now = datetime.now(bot.tz)
@@ -2133,11 +2301,17 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             bot.store.save()
         u = bot.store.ai_usage
         status = f"ჩართულია ✅ (`{bot.config.deepseek_model}`)" if bot.deepseek.is_configured else "გამორთულია ❌ (`DEEPSEEK_API_KEY` ცარიელია)"
+        gif_status = (
+            f"ჩართულია ✅ (`{bot.gif_client.provider_name}`)"
+            if (bot.config.ai_gif_enabled and bot.deepseek.is_configured and bot.gif_client.is_configured)
+            else "გამორთულია ❌ (საჭიროა `DEEPSEEK_API_KEY` + `GIPHY_API_KEY` ან `KLIPY_API_KEY`)"
+        )
         daily_lim = f"{bot.config.deepseek_daily_token_limit:,}" if bot.config.deepseek_daily_token_limit > 0 else "ულიმიტო"
         monthly_lim = f"{bot.config.deepseek_monthly_token_limit:,}" if bot.config.deepseek_monthly_token_limit > 0 else "ულიმიტო"
         watermark = bot.vip_watermark(ctx.author.id)
         await ctx.send(
             f"🤖 **DeepSeek AI სტატუსი:** {status}\n"
+            f"🎬 **AI GIF-ები:** {gif_status}\n"
             f"📅 **დღეს ({u.day}):** `{u.day_tokens:,}` / `{daily_lim}` ტოკენი ({u.day_requests} მოთხოვნა)\n"
             f"🗓️ **თვეში ({u.month}):** `{u.month_tokens:,}` / `{monthly_lim}` ტოკენი ({u.month_requests} მოთხოვნა)\n"
             f"🔒 **მაქს. პასუხი:** `{bot.config.deepseek_max_output_tokens}` ტოკენი | **სულ ისტორიაში:** `{u.total_tokens:,}` ტოკენი{watermark}"

@@ -17,6 +17,7 @@ if str(ROOT_DIR) not in sys.path:
 
 import bot as bot_mod
 import deepseek_client as ds_mod
+import gif_client as gif_mod
 import random_templates as tpl_mod
 import special_target as vip_mod
 
@@ -857,6 +858,131 @@ class TestVIPTargetMechanics(unittest.IsolatedAsyncioTestCase):
             ai_sent = m_ai.reply.call_args.args[0]
             self.assertIn("Python და CSS მაგარია", ai_sent)
             self.assertIn("\n\n", ai_sent)  # Watermark appended!
+
+
+class TestAIGifIntegration(unittest.IsolatedAsyncioTestCase):
+    def test_clean_gif_query_and_extractors(self) -> None:
+        self.assertEqual(ds_mod.clean_gif_query('"suspicious side eye!"'), "suspicious side eye")
+        self.assertIsNone(ds_mod.clean_gif_query("NONE"))
+        self.assertIsNone(ds_mod.clean_gif_query("none."))
+        self.assertIsNone(ds_mod.clean_gif_query("   "))
+
+        giphy_payload = {
+            "data": [
+                {"images": {"original": {"url": "https://media1.giphy.com/media/abc/giphy.gif"}}},
+                {"url": "https://giphy.com/gifs/def"},
+            ]
+        }
+        self.assertEqual(
+            gif_mod.extract_giphy_urls(giphy_payload),
+            ["https://media1.giphy.com/media/abc/giphy.gif", "https://giphy.com/gifs/def"],
+        )
+
+        klipy_payload = {
+            "result": True,
+            "data": {
+                "data": [
+                    {"file": {"gif": {"url": "https://static.klipy.com/ii/1/cat.gif"}}},
+                    {"file": {"hd": {"gif": {"url": "https://static.klipy.com/ii/2/dog.gif"}}}},
+                ]
+            },
+        }
+        self.assertEqual(
+            gif_mod.extract_klipy_urls(klipy_payload),
+            ["https://static.klipy.com/ii/1/cat.gif", "https://static.klipy.com/ii/2/dog.gif"],
+        )
+
+    async def test_ai_only_guarantee_cooldown_and_gif_command(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = bot_mod.BotConfig(
+                token="dummy",
+                announce_hour=23,
+                announce_minute=59,
+                timezone="Asia/Tbilisi",
+                yap_min_chars=1,
+                ignore_user_ids=set(),
+                six_seven_hater_ids=set(),
+                announce_channel_id=None,
+                deepseek_api_key="sk-test",
+                deepseek_daily_token_limit=500,
+                deepseek_monthly_token_limit=5000,
+                giphy_api_key="giphy-test-key",
+                ai_gif_enabled=True,
+                ai_gif_chance=1.0,
+                ai_gif_cooldown_minutes=10,
+            )
+            b = bot_mod.YapLeaderboardBot(cfg)
+            b.store = bot_mod.YapStatsStore(path=td_path / "yap_stats.json", history_dir=td_path / "stats_history")
+            bot_mod.register_commands(b)
+            b.gif_client.search_gif = AsyncMock(return_value="https://media.giphy.com/media/123/giphy.gif")
+
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 1
+            guild.name = "Friends"
+            chan = MagicMock(spec=discord.TextChannel)
+            chan.id = 777
+            u1 = make_member(101, display_name="გიო")
+            t0 = datetime(2026, 12, 22, 18, 0, tzinfo=tz)
+
+            # 1. If AI returns NONE -> NO GIF sent, gif search NOT called, tokens still recorded
+            b.deepseek.generate_gif_query = AsyncMock(
+                return_value=ds_mod.DeepSeekResult(text="", prompt_tokens=80, completion_tokens=5, total_tokens=85)
+            )
+            m1 = make_message(u1, guild, chan, "რაღაც ჩვეულებრივი ტექსტი")
+            url1 = await b.maybe_send_ai_gif(m1, msg_chars=24, is_vip=False, now=t0)
+            self.assertIsNone(url1)
+            b.gif_client.search_gif.assert_not_awaited()
+            m1.reply.assert_not_awaited()
+            self.assertEqual(b.store.ai_usage.day_tokens, 85)
+
+            # 2. If AI returns thematic query -> searches GIF with exact AI query and replies!
+            b.deepseek.generate_gif_query = AsyncMock(
+                return_value=ds_mod.DeepSeekResult(
+                    text="dramatic facepalm",
+                    prompt_tokens=90,
+                    completion_tokens=10,
+                    total_tokens=100,
+                )
+            )
+            m2 = make_message(u1, guild, chan, "ისევ წავაგეთ ბოლო წამზე ძმაო")
+            url2 = await b.maybe_send_ai_gif(m2, msg_chars=29, is_vip=False, now=t0 + timedelta(minutes=1))
+            self.assertEqual(url2, "https://media.giphy.com/media/123/giphy.gif")
+            b.gif_client.search_gif.assert_awaited_once_with("dramatic facepalm")
+            m2.reply.assert_awaited_once_with("https://media.giphy.com/media/123/giphy.gif", mention_author=False)
+
+            # 3. Within 10-min cooldown -> skipped without calling AI or GIF API
+            b.deepseek.generate_gif_query.reset_mock()
+            b.gif_client.search_gif.reset_mock()
+            m3 = make_message(u1, guild, chan, "კიდევ ერთი ტექსტი მალევე")
+            url3 = await b.maybe_send_ai_gif(m3, msg_chars=25, is_vip=False, now=t0 + timedelta(minutes=3))
+            self.assertIsNone(url3)
+            b.deepseek.generate_gif_query.assert_not_awaited()
+
+            # 4. !gif command works on demand and respects daily token budget hard-stop
+            gif_cmd = b.get_command("gif")
+            ctx = MagicMock(guild=guild, channel=chan, author=u1, send=AsyncMock())
+            b.deepseek.generate_gif_query = AsyncMock(
+                return_value=ds_mod.DeepSeekResult(
+                    text="cat coding",
+                    prompt_tokens=300,
+                    completion_tokens=15,
+                    total_tokens=315,  # brings day total to 500/500!
+                )
+            )
+            await gif_cmd.callback(ctx, topic="როცა კოდი მუშაობს")
+            ctx.send.assert_awaited_once_with("https://media.giphy.com/media/123/giphy.gif")
+
+            # Now budget is 500/500 -> NO GIF sent, AI and GIPHY NOT called!
+            b.deepseek.generate_gif_query.reset_mock()
+            b.gif_client.search_gif.reset_mock()
+            ctx.send.reset_mock()
+            b.last_ai_user_at.clear()
+            await gif_cmd.callback(ctx, topic="კიდევ ერთი")
+            b.deepseek.generate_gif_query.assert_not_awaited()
+            b.gif_client.search_gif.assert_not_awaited()
+            self.assertIn("ლიმიტი ამოიწურა", ctx.send.call_args.args[0])
 
 
 if __name__ == "__main__":
