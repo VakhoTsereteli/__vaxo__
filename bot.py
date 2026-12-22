@@ -2380,7 +2380,7 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         else:
             await ctx.send("🤷‍♂️ ამ თემაზე შესაბამისი GIF ვერ შეირჩა.")
 
-    @bot.command(name="aiusage", aliases=["aistats", "aitokens"])
+    @bot.command(name="aiusage", aliases=["aistats", "aitokens", "aiusers"])
     async def ai_usage(ctx: commands.Context[YapLeaderboardBot]) -> None:
         now = datetime.now(bot.tz)
         if bot.store.ai_usage.rollover(now):
@@ -2400,14 +2400,31 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         u_req_lim = f"{bot.config.deepseek_user_daily_request_limit}" if bot.config.deepseek_user_daily_request_limit > 0 else "∞"
         u_tok_lim = f"{bot.config.deepseek_user_daily_token_limit:,}" if bot.config.deepseek_user_daily_token_limit > 0 else "∞"
         watermark = bot.vip_watermark(ctx.author.id)
-        await ctx.send(
-            f"🤖 **DeepSeek AI სტატუსი:** {status}\n"
-            f"🎬 **AI GIF-ები:** {gif_status}\n"
-            f"📅 **სერვერი დღეს ({u.day}):** `{u.day_tokens:,}` / `{daily_lim}` ტოკენი ({u.day_requests} მოთხოვნა)\n"
-            f"👤 **შენ დღეს:** `{u_reqs}` / `{u_req_lim}` მოთხოვნა | `{u_toks:,}` / `{u_tok_lim}` ტოკენი\n"
-            f"🗓️ **თვეში ({u.month}):** `{u.month_tokens:,}` / `{monthly_lim}` ტოკენი ({u.month_requests} მოთხოვნა)\n"
-            f"🔒 **მაქს. პასუხი:** `{bot.config.deepseek_max_output_tokens}` ტოკენი | **სულ ისტორიაში:** `{u.total_tokens:,}` ტოკენი{watermark}"
-        )
+
+        lines = [
+            f"🤖 **DeepSeek AI სტატუსი:** {status}",
+            f"🎬 **AI GIF-ები:** {gif_status}",
+            f"📅 **სერვერი დღეს ({u.day}):** `{u.day_tokens:,}` / `{daily_lim}` ტოკენი ({u.day_requests} მოთხოვნა)",
+            f"👤 **შენ დღეს:** `{u_reqs}` / `{u_req_lim}` მოთხოვნა | `{u_toks:,}` / `{u_tok_lim}` ტოკენი",
+            f"🗓️ **თვეში ({u.month}):** `{u.month_tokens:,}` / `{monthly_lim}` ტოკენი ({u.month_requests} მოთხოვნა)",
+            f"🔒 **მაქს. პასუხი:** `{bot.config.deepseek_max_output_tokens}` ტოკენი | **სულ ისტორიაში:** `{u.total_tokens:,}` ტოკენი",
+        ]
+
+        if u.user_day_requests:
+            ranked_users = sorted(
+                u.user_day_requests.items(),
+                key=lambda item: (item[1], u.user_day_tokens.get(item[0], 0)),
+                reverse=True,
+            )[:10]
+            lines.append("")
+            lines.append("👥 **დღეს თითო იუზერზე (პირდაპირი AI მოთხოვნები):**")
+            for idx, (uid_str, req_count) in enumerate(ranked_users, start=1):
+                tok_count = u.user_day_tokens.get(uid_str, 0)
+                lines.append(
+                    f"{idx}. <@{uid_str}> — **{req_count}** / `{u_req_lim}` მოთხოვნა (`{tok_count:,}` ტოკენი)"
+                )
+
+        await ctx.send("\n".join(lines) + watermark, allowed_mentions=discord.AllowedMentions.none())
 
     @bot.command(name="incident")
     async def log_incident(ctx: commands.Context[YapLeaderboardBot], *, summary: str = "") -> None:
