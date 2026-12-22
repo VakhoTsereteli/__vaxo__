@@ -13,7 +13,7 @@ import aiohttp
 logger = logging.getLogger("yap-leaderboard-bot")
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-pro"
 
 SYSTEM_PROMPT = (
     "შენ ხარ სამეგობროს Discord სერვერის სახალისო, ოდნავ სარკასტული და მეგობრული ქართველი ბოტი. "
@@ -175,12 +175,14 @@ class DeepSeekClient:
         if max_tokens_override is not None:
             max_tokens = min(max_tokens, max(16, max_tokens_override))
 
-        payload = {
+        payload: dict[str, object] = {
             "model": self.model,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": 0.9 if mode == "roast" else 0.8,
         }
+        if "deepseek" in self.model.lower() or "deepseek.com" in self.endpoint.lower():
+            payload["thinking"] = {"type": "disabled"}
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -251,12 +253,14 @@ class DeepSeekClient:
                 messages.append({"role": item.get("role", "user"), "content": content[:200]})
         messages.append({"role": "user", "content": prompt_text[:350]})
 
-        payload = {
+        payload: dict[str, object] = {
             "model": self.model,
             "messages": messages,
             "max_tokens": 20,
             "temperature": 0.7,
         }
+        if "deepseek" in self.model.lower() or "deepseek.com" in self.endpoint.lower():
+            payload["thinking"] = {"type": "disabled"}
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
