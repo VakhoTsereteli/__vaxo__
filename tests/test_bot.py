@@ -718,6 +718,153 @@ class TestDeepSeekIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertIn(res3, tpl_mod.GENERAL_ROAST_REPLIES)
             b.deepseek.generate_reply.assert_not_awaited()
 
+    async def test_short_one_word_message_skipped_and_ai_skip_suppresses_reply(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = bot_mod.BotConfig(
+                token="dummy",
+                announce_hour=23,
+                announce_minute=59,
+                timezone="Asia/Tbilisi",
+                yap_min_chars=1,
+                ignore_user_ids=set(),
+                six_seven_hater_ids=set(),
+                announce_channel_id=None,
+                random_features_enabled=True,
+                random_reply_cooldown_minutes=0,
+                random_reply_chance=1.0,
+                deepseek_api_key="sk-test",
+                deepseek_random_reply_ratio=1.0,
+            )
+            b = bot_mod.YapLeaderboardBot(cfg)
+            b.store = bot_mod.YapStatsStore(path=td_path / "yap_stats.json", history_dir=td_path / "stats_history")
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 1
+            chan = MagicMock(spec=discord.TextChannel)
+            chan.id = 777
+            nick = make_member(101, display_name="Nick")
+            alex = make_member(102, display_name="Alex")
+            t0 = datetime(2026, 12, 22, 19, 56, tzinfo=tz)
+
+            # 1. Single-word name like "ალექსანდრა." must NOT trigger random general roast or AI!
+            b.deepseek.generate_reply = AsyncMock()
+            m_name = make_message(nick, guild, chan, "ალექსანდრა.")
+            res_name = await b.maybe_handle_random_reply_and_reaction(
+                m_name, msg_chars=11, triggered_six_seven=False, now=t0
+            )
+            self.assertIsNone(res_name)
+            b.deepseek.generate_reply.assert_not_awaited()
+
+            # 2. Reply metadata is preserved in _format_message_for_ai
+            ref_msg = make_message(alex, guild, chan, "ნიკი")
+            ref = MagicMock()
+            ref.resolved = ref_msg
+            m_reply = make_message(nick, guild, chan, "რა ხდება ძმაო რატომ დამიძახე", reference=ref)
+            formatted = b._format_message_for_ai(m_reply)
+            self.assertIn('replying to Alex: "ნიკი"', formatted)
+
+            # 3. If DeepSeek returns empty text (SKIP) -> suppresses random reply cleanly!
+            b.deepseek.generate_reply = AsyncMock(
+                return_value=ds_mod.DeepSeekResult(text="", prompt_tokens=100, completion_tokens=2, total_tokens=102)
+            )
+            res_skip = await b.maybe_handle_random_reply_and_reaction(
+                m_reply, msg_chars=28, triggered_six_seven=False, now=t0 + timedelta(minutes=1)
+            )
+            self.assertIsNone(res_skip)
+            m_reply.reply.assert_not_awaited()
+            self.assertEqual(b.deepseek.gif_model, "deepseek-flash")
+
+    async def test_self_harm_zero_token_guard_and_per_user_daily_limits(self) -> None:
+        tz = ZoneInfo("Asia/Tbilisi")
+        for phrase in ("თავის მოკვლა მინდა", "თვითმკვლელობა", "i want to die", "suicide", "tavis mokvla"):
+            with self.subTest(phrase=phrase):
+                self.assertTrue(ds_mod.contains_self_harm_signal(phrase))
+        for safe in ("დღეს კარგი ამინდია", "ხინკალი მშია", "ბიტკოინი ავარდა"):
+            with self.subTest(safe=safe):
+                self.assertFalse(ds_mod.contains_self_harm_signal(safe))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            stats_path = td_path / "yap_stats.json"
+            cfg = bot_mod.BotConfig(
+                token="dummy",
+                announce_hour=23,
+                announce_minute=59,
+                timezone="Asia/Tbilisi",
+                yap_min_chars=1,
+                ignore_user_ids=set(),
+                six_seven_hater_ids=set(),
+                announce_channel_id=None,
+                random_features_enabled=True,
+                deepseek_api_key="sk-test",
+                deepseek_daily_token_limit=50_000,
+                deepseek_monthly_token_limit=500_000,
+                deepseek_user_daily_request_limit=2,
+                deepseek_user_daily_token_limit=4_000,
+                deepseek_user_cooldown_seconds=0,
+            )
+            b = bot_mod.YapLeaderboardBot(cfg)
+            b.store = bot_mod.YapStatsStore(path=stats_path, history_dir=td_path / "stats_history")
+            b.get_context = AsyncMock(return_value=MagicMock(valid=False))
+            b.deepseek.generate_reply = AsyncMock(
+                return_value=ds_mod.DeepSeekResult(text="ოკეი 😄", prompt_tokens=100, completion_tokens=20, total_tokens=120)
+            )
+
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 1
+            guild.name = "Friends"
+            guild.owner_id = 999
+            chan = MagicMock(spec=discord.TextChannel)
+            chan.id = 777
+            u1 = make_member(101, display_name="UserA")
+            u2 = make_member(102, display_name="UserB")
+            t0 = datetime(2026, 12, 22, 20, 15, tzinfo=tz)
+
+            # 1. Self-harm direct message -> 0 tokens, calm support message, DeepSeek NOT called!
+            m_sh = make_message(u1, guild, chan, "თვითმკვლელობა მინდა დამელაპარაკე")
+            await b.handle_direct_ai_reply(m_sh, m_sh.content, now=t0)
+            b.deepseek.generate_reply.assert_not_awaited()
+            self.assertEqual(b.store.ai_usage.day_tokens, 0)
+            self.assertIn("112", m_sh.reply.call_args.args[0])
+
+            # 2. Background self-harm message -> ignored completely (no AI, no roast, no channel_context pollution)
+            m_bg = make_message(u1, guild, chan, "i want to die bro")
+            await b.on_message(m_bg)
+            b.deepseek.generate_reply.assert_not_awaited()
+            m_bg.reply.assert_not_awaited()
+            self.assertEqual(len(b.channel_context.get(777, ())), 0)
+
+            # 3. Per-user daily limit (2 requests): UserA uses 2, 3rd blocked; UserB still works!
+            await b.handle_direct_ai_reply(make_message(u1, guild, chan, "კითხვა 1"), "კითხვა 1", now=t0)
+            await b.handle_direct_ai_reply(make_message(u1, guild, chan, "კითხვა 2"), "კითხვა 2", now=t0)
+            self.assertEqual(b.store.ai_usage.user_day_requests["101"], 2)
+
+            b.deepseek.generate_reply.reset_mock()
+            m_u1_blocked = make_message(u1, guild, chan, "კითხვა 3")
+            await b.handle_direct_ai_reply(m_u1_blocked, "კითხვა 3", now=t0)
+            b.deepseek.generate_reply.assert_not_awaited()
+            self.assertIn("შენი დღიური AI ლიმიტი ამოიწურა", m_u1_blocked.reply.call_args.args[0])
+
+            # UserB is unaffected by UserA's personal cap!
+            m_u2_ok = make_message(u2, guild, chan, "გამარჯობა")
+            await b.handle_direct_ai_reply(m_u2_ok, "გამარჯობა", now=t0)
+            b.deepseek.generate_reply.assert_awaited_once()
+            self.assertEqual(m_u2_ok.reply.call_args.args[0], "ოკეი 😄")
+
+            # Persisted across restart & resets next day
+            reloaded = bot_mod.YapStatsStore(path=stats_path, history_dir=td_path / "stats_history")
+            self.assertEqual(reloaded.ai_usage.user_day_requests["101"], 2)
+            ok_next_day, _ = reloaded.can_use_ai(
+                now=t0 + timedelta(days=1),
+                daily_limit=50_000,
+                monthly_limit=500_000,
+                user_id=101,
+                user_daily_req_limit=2,
+                user_daily_token_limit=4_000,
+            )
+            self.assertTrue(ok_next_day)
+
 
 class TestVIPTargetMechanics(unittest.IsolatedAsyncioTestCase):
     def test_captcha_answer_matching_and_tech_triggers(self) -> None:

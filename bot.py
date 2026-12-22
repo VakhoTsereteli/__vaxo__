@@ -20,8 +20,11 @@ from dotenv import load_dotenv
 from deepseek_client import (
     AIUsageState,
     DEFAULT_DEEPSEEK_BASE_URL,
+    DEFAULT_DEEPSEEK_GIF_MODEL,
     DEFAULT_DEEPSEEK_MODEL,
+    SELF_HARM_SUPPORT_MESSAGE,
     DeepSeekClient,
+    contains_self_harm_signal,
 )
 from gif_client import GifSearchClient
 from random_templates import (
@@ -176,11 +179,14 @@ class BotConfig:
     spontaneous_daily_enabled: bool = True
     deepseek_api_key: str = ""
     deepseek_model: str = DEFAULT_DEEPSEEK_MODEL
+    deepseek_gif_model: str = DEFAULT_DEEPSEEK_GIF_MODEL
     deepseek_base_url: str = DEFAULT_DEEPSEEK_BASE_URL
-    deepseek_max_output_tokens: int = 160
+    deepseek_max_output_tokens: int = 120
     deepseek_daily_token_limit: int = 50_000
     deepseek_monthly_token_limit: int = 500_000
-    deepseek_context_messages: int = 6
+    deepseek_user_daily_request_limit: int = 12
+    deepseek_user_daily_token_limit: int = 4_000
+    deepseek_context_messages: int = 4
     deepseek_user_cooldown_seconds: int = 15
     deepseek_random_reply_ratio: float = 0.50
     vip_target_user_id: Optional[int] = DEFAULT_VIP_TARGET_USER_ID
@@ -261,9 +267,10 @@ class BotConfig:
             spontaneous_daily_enabled=_parse_bool(os.getenv("SPONTANEOUS_DAILY_ENABLED"), default=True),
             deepseek_api_key=(os.getenv("DEEPSEEK_API_KEY") or "").strip(),
             deepseek_model=(os.getenv("DEEPSEEK_MODEL") or DEFAULT_DEEPSEEK_MODEL).strip(),
+            deepseek_gif_model=(os.getenv("DEEPSEEK_GIF_MODEL") or DEFAULT_DEEPSEEK_GIF_MODEL).strip(),
             deepseek_base_url=(os.getenv("DEEPSEEK_BASE_URL") or DEFAULT_DEEPSEEK_BASE_URL).strip(),
             deepseek_max_output_tokens=_parse_int_range(
-                os.getenv("DEEPSEEK_MAX_OUTPUT_TOKENS"), default=160, min_value=16, max_value=1000
+                os.getenv("DEEPSEEK_MAX_OUTPUT_TOKENS"), default=120, min_value=16, max_value=1000
             ),
             deepseek_daily_token_limit=_parse_int_range(
                 os.getenv("DEEPSEEK_DAILY_TOKEN_LIMIT"), default=50_000, min_value=0, max_value=50_000_000
@@ -271,8 +278,14 @@ class BotConfig:
             deepseek_monthly_token_limit=_parse_int_range(
                 os.getenv("DEEPSEEK_MONTHLY_TOKEN_LIMIT"), default=500_000, min_value=0, max_value=500_000_000
             ),
+            deepseek_user_daily_request_limit=_parse_int_range(
+                os.getenv("DEEPSEEK_USER_DAILY_REQUEST_LIMIT"), default=12, min_value=0, max_value=10_000
+            ),
+            deepseek_user_daily_token_limit=_parse_int_range(
+                os.getenv("DEEPSEEK_USER_DAILY_TOKEN_LIMIT"), default=4_000, min_value=0, max_value=5_000_000
+            ),
             deepseek_context_messages=_parse_int_range(
-                os.getenv("DEEPSEEK_CONTEXT_MESSAGES"), default=6, min_value=0, max_value=20
+                os.getenv("DEEPSEEK_CONTEXT_MESSAGES"), default=4, min_value=0, max_value=20
             ),
             deepseek_user_cooldown_seconds=_parse_int_range(
                 os.getenv("DEEPSEEK_USER_COOLDOWN_SECONDS"), default=15, min_value=0, max_value=3600
@@ -548,6 +561,12 @@ class YapStatsStore:
                     month_requests=int(raw_ai.get("month_requests", 0)),
                     total_tokens=int(raw_ai.get("total_tokens", 0)),
                     total_requests=int(raw_ai.get("total_requests", 0)),
+                    user_day_requests={
+                        str(k): int(v) for k, v in (raw_ai.get("user_day_requests") or {}).items()
+                    },
+                    user_day_tokens={
+                        str(k): int(v) for k, v in (raw_ai.get("user_day_tokens") or {}).items()
+                    },
                 )
             else:
                 self.ai_usage = AIUsageState()
@@ -736,15 +755,30 @@ class YapStatsStore:
             shield.used = True
             self.save()
 
-    def can_use_ai(self, now: datetime, daily_limit: int, monthly_limit: int) -> tuple[bool, str]:
+    def can_use_ai(
+        self,
+        now: datetime,
+        daily_limit: int,
+        monthly_limit: int,
+        user_id: Optional[int] = None,
+        user_daily_req_limit: int = 0,
+        user_daily_token_limit: int = 0,
+    ) -> tuple[bool, str]:
         changed = self.ai_usage.rollover(now)
-        ok, reason = self.ai_usage.check_budget(now, daily_limit, monthly_limit)
+        ok, reason = self.ai_usage.check_budget(
+            now=now,
+            daily_limit=daily_limit,
+            monthly_limit=monthly_limit,
+            user_id=user_id,
+            user_daily_req_limit=user_daily_req_limit,
+            user_daily_token_limit=user_daily_token_limit,
+        )
         if changed:
             self.save()
         return ok, reason
 
-    def record_ai_usage(self, now: datetime, tokens_used: int) -> AIUsageState:
-        self.ai_usage.record(now, tokens_used)
+    def record_ai_usage(self, now: datetime, tokens_used: int, user_id: Optional[int] = None) -> AIUsageState:
+        self.ai_usage.record(now, tokens_used, user_id=user_id)
         self.save()
         return self.ai_usage
 
@@ -795,6 +829,7 @@ class YapLeaderboardBot(commands.Bot):
         self.deepseek = DeepSeekClient(
             api_key=config.deepseek_api_key,
             model=config.deepseek_model,
+            gif_model=config.deepseek_gif_model,
             base_url=config.deepseek_base_url,
             max_output_tokens=config.deepseek_max_output_tokens,
         )
@@ -943,6 +978,15 @@ class YapLeaderboardBot(commands.Bot):
             except discord.HTTPException as exc:
                 logger.warning("6-7 პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
 
+        # 0-token safety guard: never send self-harm/suicide content to AI or roast/GIF it
+        if contains_self_harm_signal(message.content):
+            if self._is_direct_bot_interaction(message):
+                try:
+                    await message.reply(SELF_HARM_SUPPORT_MESSAGE, mention_author=False)
+                except discord.HTTPException:
+                    pass
+            return
+
         is_vip = self.is_vip_target(message.author.id)
         prev_vip_seen = self.vip_last_message_at.get(guild_id) if is_vip else None
         if is_vip:
@@ -994,7 +1038,7 @@ class YapLeaderboardBot(commands.Bot):
         self._append_channel_context(
             channel_id=message.channel.id,
             role="user",
-            content=f"{message.author.display_name}: {message.content[:280]}",
+            content=self._format_message_for_ai(message),
         )
 
     def is_vip_target(self, user_id: int) -> bool:
@@ -1220,10 +1264,10 @@ class YapLeaderboardBot(commands.Bot):
                 pass
             return True
 
-        if msg_chars >= 12 and self.deepseek.is_configured and roll < 0.55:
+        if msg_chars >= 20 and len(cleaned.split()) >= 3 and self.deepseek.is_configured and roll < 0.55:
             ai_text, _ = await self.generate_ai_reply(
                 channel_id=message.channel.id,
-                prompt_text=f"{message.author.display_name}: {message.content}",
+                prompt_text=self._format_message_for_ai(message),
                 mode="roast",
                 now=now,
                 max_tokens_override=100,
@@ -1238,6 +1282,17 @@ class YapLeaderboardBot(commands.Bot):
                 return True
 
         return False
+
+    def _format_message_for_ai(self, message: discord.Message, override_text: Optional[str] = None) -> str:
+        body = (override_text if override_text is not None else message.content).strip()[:280]
+        author = message.author.display_name
+        ref = message.reference
+        if ref is not None and isinstance(ref.resolved, discord.Message):
+            ref_author = ref.resolved.author.display_name
+            ref_body = ref.resolved.content.strip().replace("\n", " ")[:90]
+            if ref_body:
+                return f'{author} (replying to {ref_author}: "{ref_body}"): {body}'
+        return f"{author}: {body}"
 
     def _append_channel_context(self, channel_id: int, role: str, content: str) -> None:
         max_ctx = self.config.deepseek_context_messages
@@ -1272,8 +1327,9 @@ class YapLeaderboardBot(commands.Bot):
         now: Optional[datetime] = None,
         max_tokens_override: Optional[int] = None,
         system_prompt_override: Optional[str] = None,
+        user_id: Optional[int] = None,
     ) -> tuple[Optional[str], Optional[str]]:
-        """Generates a DeepSeek reply while enforcing strict daily/monthly token limits.
+        """Generates a DeepSeek reply while enforcing strict server and per-user token limits.
 
         Returns (reply_text, limit_or_error_reason).
         """
@@ -1286,6 +1342,9 @@ class YapLeaderboardBot(commands.Bot):
                 now=now,
                 daily_limit=self.config.deepseek_daily_token_limit,
                 monthly_limit=self.config.deepseek_monthly_token_limit,
+                user_id=user_id,
+                user_daily_req_limit=self.config.deepseek_user_daily_request_limit,
+                user_daily_token_limit=self.config.deepseek_user_daily_token_limit,
             )
             if not ok:
                 return None, reason
@@ -1301,7 +1360,9 @@ class YapLeaderboardBot(commands.Bot):
             if result is None:
                 return None, "DeepSeek API დროებით მიუწვდომელია."
 
-            self.store.record_ai_usage(now=now, tokens_used=result.total_tokens)
+            self.store.record_ai_usage(now=now, tokens_used=result.total_tokens, user_id=user_id)
+            if not result.text:
+                return None, "SKIP"
             self._append_channel_context(channel_id=channel_id, role="assistant", content=result.text)
             return result.text, None
 
@@ -1312,6 +1373,7 @@ class YapLeaderboardBot(commands.Bot):
         now: Optional[datetime] = None,
         allow_none: bool = True,
         is_vip: bool = False,
+        user_id: Optional[int] = None,
     ) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """Generates a strictly AI-chosen thematic GIF URL.
 
@@ -1335,6 +1397,9 @@ class YapLeaderboardBot(commands.Bot):
                 now=now,
                 daily_limit=self.config.deepseek_daily_token_limit,
                 monthly_limit=self.config.deepseek_monthly_token_limit,
+                user_id=user_id,
+                user_daily_req_limit=self.config.deepseek_user_daily_request_limit,
+                user_daily_token_limit=self.config.deepseek_user_daily_token_limit,
             )
             if not ok:
                 return None, None, reason
@@ -1349,7 +1414,7 @@ class YapLeaderboardBot(commands.Bot):
             if result is None:
                 return None, None, "DeepSeek API დროებით მიუწვდომელია."
 
-            self.store.record_ai_usage(now=now, tokens_used=result.total_tokens)
+            self.store.record_ai_usage(now=now, tokens_used=result.total_tokens, user_id=user_id)
 
         query = result.text.strip()
         if not query:
@@ -1390,7 +1455,7 @@ class YapLeaderboardBot(commands.Bot):
 
         gif_url, query, _ = await self.generate_thematic_gif(
             channel_id=message.channel.id,
-            prompt_text=f"{message.author.display_name}: {message.content}",
+            prompt_text=self._format_message_for_ai(message),
             now=now,
             allow_none=True,
             is_vip=is_vip,
@@ -1414,6 +1479,13 @@ class YapLeaderboardBot(commands.Bot):
         now: Optional[datetime] = None,
     ) -> bool:
         now = now or datetime.now(self.tz)
+        if contains_self_harm_signal(prompt_text) or contains_self_harm_signal(message.content):
+            try:
+                await message.reply(SELF_HARM_SUPPORT_MESSAGE, mention_author=False)
+            except discord.HTTPException:
+                pass
+            return True
+
         if not self.deepseek.is_configured:
             fallback = self.picker.pick("keyword_bot_fallback", KEYWORD_TRIGGERS[0][1])
             try:
@@ -1429,7 +1501,7 @@ class YapLeaderboardBot(commands.Bot):
 
         self.last_ai_user_at[message.author.id] = now
         final_prompt = (
-            f"{message.author.display_name}: {prompt_text}"
+            self._format_message_for_ai(message, override_text=prompt_text)
             if prompt_text
             else f"{message.author.display_name}-მ უბრალოდ დაგთაგა და არაფერი მოგწერა."
         )
@@ -1447,6 +1519,7 @@ class YapLeaderboardBot(commands.Bot):
                     mode="chat",
                     now=now,
                     system_prompt_override=sys_prompt,
+                    user_id=message.author.id,
                 )
         except (TypeError, AttributeError, discord.HTTPException):
             reply_text, err_reason = await self.generate_ai_reply(
@@ -1455,6 +1528,7 @@ class YapLeaderboardBot(commands.Bot):
                 mode="chat",
                 now=now,
                 system_prompt_override=sys_prompt,
+                user_id=message.author.id,
             )
 
         if reply_text is not None:
@@ -1503,8 +1577,9 @@ class YapLeaderboardBot(commands.Bot):
             if random.random() < self.config.random_late_night_chance:
                 return self.picker.pick("late_night", LATE_NIGHT_REPLIES)
 
-        # 4. General absurdist / fact-check / roast reply
-        if msg_chars >= 8 and random.random() < self.config.random_reply_chance:
+        # 4. General absurdist / fact-check / roast reply (skip 1-2 word names/greetings!)
+        word_count = len(cleaned.split())
+        if msg_chars >= 20 and word_count >= 3 and random.random() < self.config.random_reply_chance:
             return self.picker.pick("general_roast", GENERAL_ROAST_REPLIES)
 
         return None
@@ -1547,20 +1622,27 @@ class YapLeaderboardBot(commands.Bot):
         if reply_text is None:
             return None
 
-        self.last_random_reply_at[guild_id] = now
-
-        # Blend AI-generated contextual roasts with static templates (graceful fallback on limit/error)
-        if self.deepseek.is_configured and random.random() < self.config.deepseek_random_reply_ratio:
-            ai_text, _ = await self.generate_ai_reply(
+        # Blend AI-generated contextual roasts with static templates (only on 3+ word messages)
+        cleaned_words = len(_strip_discord_noise(message.content).strip().split())
+        if (
+            self.deepseek.is_configured
+            and cleaned_words >= 3
+            and msg_chars >= 20
+            and random.random() < self.config.deepseek_random_reply_ratio
+        ):
+            ai_text, ai_err = await self.generate_ai_reply(
                 channel_id=message.channel.id,
-                prompt_text=f"{message.author.display_name}: {message.content}",
+                prompt_text=self._format_message_for_ai(message),
                 mode="roast",
                 now=now,
                 max_tokens_override=90,
             )
+            if ai_err == "SKIP":
+                return None
             if ai_text is not None:
                 reply_text = ai_text
 
+        self.last_random_reply_at[guild_id] = now
         try:
             await message.reply(
                 reply_text,
@@ -2268,6 +2350,9 @@ def register_commands(bot: YapLeaderboardBot) -> None:
     async def send_ai_gif(ctx: commands.Context[YapLeaderboardBot], *, topic: str = "") -> None:
         if ctx.guild is None:
             return
+        if contains_self_harm_signal(topic):
+            await ctx.send(SELF_HARM_SUPPORT_MESSAGE)
+            return
         now = datetime.now(bot.tz)
         last_user = bot.last_ai_user_at.get(ctx.author.id)
         user_cd = timedelta(seconds=bot.config.deepseek_user_cooldown_seconds)
@@ -2286,6 +2371,7 @@ def register_commands(bot: YapLeaderboardBot) -> None:
             now=now,
             allow_none=False,
             is_vip=bot.is_vip_target(ctx.author.id),
+            user_id=ctx.author.id,
         )
         if gif_url:
             await ctx.send(gif_url)
@@ -2300,7 +2386,7 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         if bot.store.ai_usage.rollover(now):
             bot.store.save()
         u = bot.store.ai_usage
-        status = f"ჩართულია ✅ (`{bot.config.deepseek_model}`)" if bot.deepseek.is_configured else "გამორთულია ❌ (`DEEPSEEK_API_KEY` ცარიელია)"
+        status = f"ჩართულია ✅ (`{bot.config.deepseek_model}` | GIF: `{bot.config.deepseek_gif_model}`)" if bot.deepseek.is_configured else "გამორთულია ❌ (`DEEPSEEK_API_KEY` ცარიელია)"
         gif_status = (
             f"ჩართულია ✅ (`{bot.gif_client.provider_name}`)"
             if (bot.config.ai_gif_enabled and bot.deepseek.is_configured and bot.gif_client.is_configured)
@@ -2308,11 +2394,17 @@ def register_commands(bot: YapLeaderboardBot) -> None:
         )
         daily_lim = f"{bot.config.deepseek_daily_token_limit:,}" if bot.config.deepseek_daily_token_limit > 0 else "ულიმიტო"
         monthly_lim = f"{bot.config.deepseek_monthly_token_limit:,}" if bot.config.deepseek_monthly_token_limit > 0 else "ულიმიტო"
+        uid_key = str(ctx.author.id)
+        u_reqs = u.user_day_requests.get(uid_key, 0)
+        u_toks = u.user_day_tokens.get(uid_key, 0)
+        u_req_lim = f"{bot.config.deepseek_user_daily_request_limit}" if bot.config.deepseek_user_daily_request_limit > 0 else "∞"
+        u_tok_lim = f"{bot.config.deepseek_user_daily_token_limit:,}" if bot.config.deepseek_user_daily_token_limit > 0 else "∞"
         watermark = bot.vip_watermark(ctx.author.id)
         await ctx.send(
             f"🤖 **DeepSeek AI სტატუსი:** {status}\n"
             f"🎬 **AI GIF-ები:** {gif_status}\n"
-            f"📅 **დღეს ({u.day}):** `{u.day_tokens:,}` / `{daily_lim}` ტოკენი ({u.day_requests} მოთხოვნა)\n"
+            f"📅 **სერვერი დღეს ({u.day}):** `{u.day_tokens:,}` / `{daily_lim}` ტოკენი ({u.day_requests} მოთხოვნა)\n"
+            f"👤 **შენ დღეს:** `{u_reqs}` / `{u_req_lim}` მოთხოვნა | `{u_toks:,}` / `{u_tok_lim}` ტოკენი\n"
             f"🗓️ **თვეში ({u.month}):** `{u.month_tokens:,}` / `{monthly_lim}` ტოკენი ({u.month_requests} მოთხოვნა)\n"
             f"🔒 **მაქს. პასუხი:** `{bot.config.deepseek_max_output_tokens}` ტოკენი | **სულ ისტორიაში:** `{u.total_tokens:,}` ტოკენი{watermark}"
         )
