@@ -53,7 +53,8 @@ from scapegoat_views import (
     AsmTicketView,
     BlameOrderView,
 )
-from v2_store import STARTING_BALANCE, V2Store
+from trade_views import TradeOfferView, roll_crate_item
+from v2_store import ALL_ITEMS, CRATE_PRICE, SHOP_ITEMS, STARTING_BALANCE, V2Store
 
 TZ = ZoneInfo("Asia/Tbilisi")
 
@@ -693,6 +694,164 @@ class TestScapegoatAndAssemblyFeatures(unittest.IsolatedAsyncioTestCase):
         self.store.create_asm_ticket_number(1)
         embed = bot._build_recap_embed(1, self.store.daily[1], "2026-12-23")
         self.assertTrue(any(DEFAULT_SCAPEGOAT_NAME in (f.name or "") for f in embed.fields))
+
+
+class TestTradingEconomyAndDefense(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        root = Path(self.tmpdir.name)
+        self.store = V2Store(path=root / "v2_data.json", history_dir=root / "v2_history")
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def _make_guild_for_jail(self) -> MagicMock:
+        fake_guild = MagicMock(spec=discord.Guild)
+        fake_guild.id = 1
+        fake_guild.owner_id = 999
+        fake_guild.me = MagicMock()
+        fake_guild.me.guild_permissions = SimpleNamespace(moderate_members=True, manage_nicknames=True)
+        fake_guild.me.top_role = 100
+        return fake_guild
+
+    async def test_shield_blocks_jail_timeout(self) -> None:
+        bot = FriendBotV2(store=self.store)
+        attacker = _make_user(101, "Attacker")
+        defender = _make_user(102, "Defender")
+        attacker.timeout = AsyncMock()
+        defender.timeout = AsyncMock()
+        self.store.add_item(1, 101, "jail", 1)
+        self.store.add_item(1, 102, "shield", 1)
+
+        ctx = MagicMock(author=attacker, guild=self._make_guild_for_jail(), reply=AsyncMock())
+        await bot.get_command("jail").callback(ctx, defender)
+
+        # Timeout MUST NOT be applied; both shield and jail ticket consumed
+        defender.timeout.assert_not_awaited()
+        self.assertNotIn("shield", self.store.get_user(1, 102).items)
+        self.assertNotIn("jail", self.store.get_user(1, 101).items)
+        self.assertIn("დაცვის ფარმა", ctx.reply.call_args.args[0])
+
+    async def test_reflect_bounces_jail_back_onto_attacker(self) -> None:
+        bot = FriendBotV2(store=self.store)
+        attacker = _make_user(101, "Attacker")
+        defender = _make_user(102, "Defender")
+        attacker.timeout = AsyncMock()
+        defender.timeout = AsyncMock()
+        self.store.add_item(1, 101, "superjail", 1)
+        self.store.add_item(1, 102, "reflect", 1)
+
+        ctx = MagicMock(author=attacker, guild=self._make_guild_for_jail(), reply=AsyncMock())
+        await bot.get_command("superjail").callback(ctx, defender)
+
+        defender.timeout.assert_not_awaited()
+        attacker.timeout.assert_awaited_once()
+        self.assertNotIn("reflect", self.store.get_user(1, 102).items)
+        self.assertNotIn("superjail", self.store.get_user(1, 101).items)
+        self.assertIn("სარკემ", ctx.reply.call_args.args[0])
+
+    async def test_lucky_charm_adds_50pct_bonus_on_blackjack_win(self) -> None:
+        player = _make_user(101, "LuckyPlayer")
+        self.store.add_item(1, 101, "lucky", 1)
+        self.store.adjust_balance(1, 101, -200)  # 800
+        view = BlackjackView(self.store, 1, player, bet=200)
+        view.player_hand = [("10", "♠️"), ("10", "♥️")]  # 20
+        view.dealer_hand = [("10", "♦️"), ("8", "♣️")]   # 18
+        embed = view.settle()
+        # Regular payout: +400 -> 1200; profit=200 -> lucky bonus +100 -> 1300
+        self.assertEqual(self.store.get_user(1, 101).balance, 1300)
+        self.assertNotIn("lucky", self.store.get_user(1, 101).items)
+        self.assertIn("თილისმამ", embed.description or "")
+
+    def test_daily_shop_stock_scarcity_and_restock(self) -> None:
+        self.store.adjust_balance(1, 101, 20_000)
+        max_jails = SHOP_ITEMS["jail"]["daily_stock"]
+        for _ in range(max_jails):
+            ok, err, _ = self.store.buy_from_shop(1, 101, "jail", "2026-12-23")
+            self.assertTrue(ok, err)
+        # Sold out today
+        ok_out, err_out, _ = self.store.buy_from_shop(1, 101, "jail", "2026-12-23")
+        self.assertFalse(ok_out)
+        self.assertIn("ამოიწურა", err_out)
+        # Crate-exclusive item cannot be bought from shop
+        ok_rare, err_rare, _ = self.store.buy_from_shop(1, 101, "reflect", "2026-12-23")
+        self.assertFalse(ok_rare)
+        self.assertIn("!crate", err_rare)
+        # Restocked next day
+        ok_next, _, _ = self.store.buy_from_shop(1, 101, "jail", "2026-12-24")
+        self.assertTrue(ok_next)
+
+    def test_marketplace_list_buy_cancel_and_persistence(self) -> None:
+        now = datetime(2026, 12, 23, 23, 0, tzinfo=TZ)
+        self.store.add_item(1, 101, "reflect", 2)
+        self.store.adjust_balance(1, 102, 5_000)
+
+        listing1, err1 = self.store.create_listing(1, 101, "reflect", 2_000, now)
+        self.assertIsNotNone(listing1, err1)
+        assert listing1 is not None
+        self.assertEqual(self.store.get_user(1, 101).items.get("reflect"), 1)  # 1 in escrow
+
+        listing2, _ = self.store.create_listing(1, 101, "reflect", 2_500, now)
+        assert listing2 is not None
+        self.assertNotIn("reflect", self.store.get_user(1, 101).items)
+
+        # Reload store to verify market persistence
+        reloaded = V2Store(path=self.store.path, history_dir=self.store.history_dir)
+        self.assertEqual(len(reloaded.market[1]), 2)
+
+        # Buyer purchases listing1
+        ok_buy, _, bought = reloaded.buy_listing(1, listing1.id, 102)
+        self.assertTrue(ok_buy)
+        self.assertIsNotNone(bought)
+        self.assertEqual(reloaded.get_user(1, 102).items.get("reflect"), 1)
+        self.assertEqual(reloaded.get_user(1, 101).balance, STARTING_BALANCE + 2_000)
+        self.assertEqual(reloaded.daily[1].trades_completed, 1)
+
+        # Seller cancels listing2 -> item returned to inventory
+        ok_cancel, _, _ = reloaded.cancel_listing(1, listing2.id, 101)
+        self.assertTrue(ok_cancel)
+        self.assertEqual(reloaded.get_user(1, 101).items.get("reflect"), 1)
+
+    async def test_p2p_trade_coins_and_barter_views(self) -> None:
+        alice = _make_user(101, "Alice")
+        bob = _make_user(102, "Bob")
+        self.store.add_item(1, 101, "shield", 1)
+        self.store.add_item(1, 101, "reflect", 1)
+        self.store.add_item(1, 102, "jail", 1)
+
+        # 1) Item <-> Coins trade: Alice sells shield to Bob for 900
+        view_coins = TradeOfferView(self.store, 1, alice, bob, offer_item="shield", ask_coins=900)
+        # Alice cannot accept her own trade
+        alice_inter = _make_interaction(alice)
+        await view_coins.accept_btn.callback(alice_inter)
+        alice_inter.response.send_message.assert_awaited()
+        self.assertFalse(view_coins.resolved)
+
+        # Bob accepts
+        await view_coins.accept_btn.callback(_make_interaction(bob))
+        self.assertTrue(view_coins.resolved)
+        self.assertEqual(self.store.get_user(1, 101).balance, STARTING_BALANCE + 900)
+        self.assertEqual(self.store.get_user(1, 102).balance, STARTING_BALANCE - 900)
+        self.assertEqual(self.store.get_user(1, 102).items.get("shield"), 1)
+
+        # 2) Item <-> Item barter: Alice swaps reflect for Bob's jail
+        view_barter = TradeOfferView(self.store, 1, alice, bob, offer_item="reflect", ask_item="jail")
+        await view_barter.accept_btn.callback(_make_interaction(bob))
+        self.assertTrue(view_barter.resolved)
+        self.assertEqual(self.store.get_user(1, 101).items.get("jail"), 1)
+        self.assertEqual(self.store.get_user(1, 102).items.get("reflect"), 1)
+        self.assertEqual(self.store.daily[1].trades_completed, 2)
+
+    async def test_crate_command_grants_valid_item(self) -> None:
+        bot = FriendBotV2(store=self.store)
+        player = _make_user(101, "Opener")
+        ctx = MagicMock(author=player, guild=MagicMock(id=1), send=AsyncMock(), reply=AsyncMock())
+
+        self.assertIn(roll_crate_item(), ALL_ITEMS)
+        await bot.get_command("crate").callback(ctx)
+        self.assertEqual(self.store.get_user(1, 101).balance, STARTING_BALANCE - CRATE_PRICE)
+        self.assertEqual(sum(self.store.get_user(1, 101).items.values()), 1)
+        ctx.send.assert_awaited_once()
 
 
 if __name__ == "__main__":

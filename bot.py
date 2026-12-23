@@ -55,7 +55,14 @@ from scapegoat_views import (
     BlameOrderView,
     pick_asm_punishment,
 )
-from v2_store import CURRENCY, SHOP_ITEMS, DailyRecapStats, V2Store
+from trade_views import (
+    RARITY_STYLE,
+    TradeOfferView,
+    format_crate_odds,
+    roll_bonus_drop,
+    roll_crate_item,
+)
+from v2_store import ALL_ITEMS, CRATE_PRICE, CURRENCY, SHOP_ITEMS, DailyRecapStats, V2Store
 
 logging.basicConfig(
     level=logging.INFO,
@@ -73,6 +80,9 @@ SUE_COOLDOWN_SECONDS = 60
 BLAME_COOLDOWN_SECONDS = 30
 ASM_COOLDOWN_SECONDS = 30
 ROB_SHIELD_FINE = 250
+ROB_REFLECT_FINE = 500
+DAILY_BONUS_DROP_CHANCE = 0.20
+WORK_BONUS_DROP_CHANCE = 0.15
 
 
 def next_daily_run(now: datetime, hour: int, minute: int) -> datetime:
@@ -363,6 +373,8 @@ class FriendBotV2(commands.Bot):
             activity_parts.append(f"📜 ახალი ციტატა: **{stats.quotes_added}**")
         if stats.bets_resolved > 0:
             activity_parts.append(f"📊 დახურული ფსონი: **{stats.bets_resolved}**")
+        if stats.trades_completed > 0:
+            activity_parts.append(f"🤝 გარიგება: **{stats.trades_completed}**")
         if activity_parts:
             embed.add_field(name="🏛️ დღის მოვლენები", value=" • ".join(activity_parts), inline=False)
 
@@ -406,6 +418,7 @@ class FriendBotV2(commands.Bot):
                 or stats.court_cases > 0
                 or stats.quotes_added > 0
                 or stats.bets_resolved > 0
+                or stats.trades_completed > 0
                 or stats.scapegoat_blames > 0
                 or stats.scapegoat_asm_tickets > 0
             )
@@ -423,6 +436,7 @@ class FriendBotV2(commands.Bot):
                 "court_cases": stats.court_cases,
                 "quotes_added": stats.quotes_added,
                 "bets_resolved": stats.bets_resolved,
+                "trades_completed": stats.trades_completed,
                 "scapegoat_blames": stats.scapegoat_blames,
                 "scapegoat_asm_tickets": stats.scapegoat_asm_tickets,
             }
@@ -517,52 +531,52 @@ class FriendBotV2(commands.Bot):
                 description="ჩატში სპამი გამორთულია — ბოტი მხოლოდ ბრძანებებზე და ღილაკებზე მუშაობს (+ 23:59 დღის შეჯამება).",
                 color=0x5865F2,
             )
+            # embed.add_field(
+            #     name="💰 ეკონომიკა, მაღაზია და ვაჭრობა",
+            #     value=(
+            #         "`!bal [@user]` — ბალანსი და ინვენტარი\n"
+            #         "`!daily` / `!work` — შემოსავალი (+ იშვიათი ნივთის drop შანსი)\n"
+            #         "`!pay @user <თანხა>` • `!rob @user` • `!rich`\n"
+            #         "`!shop` / `!buy <item>` — დღიურად ლიმიტირებული მაღაზია\n"
+            #         f"`!crate` — საიდუმლო სკივრი (`{CRATE_PRICE}{CURRENCY}`, Rare/Epic ნივთებით)\n"
+            #         "`!market` • `!sell <item> <ფასი>` • `!buyitem <id>` • `!cancelsell <id>` — ბაზარი\n"
+            #         "`!trade @user <ჩემი_ნივთი> <ფასი|ნივთი>` — პირდაპირი გაცვლა (P2P)\n"
+            #         "`!setnick @user <სახელი>` • `!jail @user` (1წთ) • `!superjail @user` (5წთ)"
+            #     ),
+            #     inline=False,
+            # )
+            # embed.add_field(
+            #     name="🎰 კაზინო, დუელი და ფსონები",
+            #     value=(
+            #         "`!bj <თანხა|all|half>` — ბლექჯეკი (ღილაკებით)\n"
+            #         "`!rl <თანხა> <წითელი|შავი|მწვანე|ლუწი|კენტი|0-36>` — რულეტკა\n"
+            #         "`!cf <თანხა> [არიოლი|რეშკა]` — მონეტა 50/50\n"
+            #         "`!duel @user <თანხა>` — 1v1 დუელი ღილაკებით\n"
+            #         "`!bet <კითხვა>` — მეგობრული ფსონი (კი/არა)\n"
+            #         "`!betin <id> <კი|არა> <თანხა>` • `!betclose <id> <კი|არა|გაუქმება>` • `!bets`"
+            #     ),
+            #     inline=False,
+            # )
             embed.add_field(
-                name="💰 ეკონომიკა და მაღაზია",
-                value=(
-                    "`!bal [@user]` — ბალანსი და ინვენტარი\n"
-                    "`!daily` — დღიური ბონუსი (სტრიქით იზრდება)\n"
-                    "`!work` — გამომუშავება (30 წთ cooldown)\n"
-                    "`!pay @user <თანხა>` — გადარიცხვა\n"
-                    "`!rob @user` — ძარცვის მცდელობა (ფარი ბლოკავს!)\n"
-                    "`!rich` — სერვერის ტოპ მდიდრები\n"
-                    "`!shop` / `!buy <item>` — მაღაზია (`shield`, `lawyer`, `nick`, `jail`)\n"
-                    "`!setnick @user <სახელი>` / `!jail @user` — ბილეთების გამოყენება"
-                ),
-                inline=False,
-            )
-            embed.add_field(
-                name="🎰 კაზინო, დუელი და ფსონები",
-                value=(
-                    "`!bj <თანხა|all|half>` — ბლექჯეკი (ღილაკებით)\n"
-                    "`!rl <თანხა> <წითელი|შავი|მწვანე|ლუწი|კენტი|0-36>` — რულეტკა\n"
-                    "`!cf <თანხა> [არიოლი|რეშკა]` — მონეტა 50/50\n"
-                    "`!duel @user <თანხა>` — 1v1 დუელი ღილაკებით\n"
-                    "`!bet <კითხვა>` — მეგობრული ფსონი (კი/არა)\n"
-                    "`!betin <id> <კი|არა> <თანხა>` • `!betclose <id> <კი|არა|გაუქმება>` • `!bets`"
-                ),
-                inline=False,
-            )
-            embed.add_field(
-                name="⚖️ სასამართლო და შიდა ხუმრობები",
+                name="⚖️ სასამართლო",
                 value=(
                     "`!sue @user <ბრალდება>` — სხდომის გახსნა (60 წმ ხმის მიცემა + AI განაჩენი)\n"
                     "`!cases` — ბოლო საქმეების არქივი\n"
-                    f"`!blame [მიზეზი]` — {self.scapegoat_name}-ის დასჯის ორდერი (+ მრიცხველი)\n"
+                    f"`!blame [მიზეზი]` — დასჯის ორდერი (+ მრიცხველი)\n"
                     f"`!asm [პროექტი]` — „დაწერე Assembly-ში“ Jira ბილეთი ({self.scapegoat_name}-ზე)"
                 ),
                 inline=False,
             )
-            embed.add_field(
-                name="📜 ციტატების მუზეუმი",
-                value=(
-                    "`!quote` (მესიჯზე Reply-ით) ან `!quote @user <ტექსტი>` — შენახვა\n"
-                    "`!q [id]` — შემთხვევითი (ან კონკრეტული) ციტატა\n"
-                    "`!quotes [გვერდი]` — ყველა ციტატა\n"
-                    "`!who` — გამოიცანი ვინ თქვა (+150₾)"
-                ),
-                inline=False,
-            )
+            # embed.add_field(
+            #     name="📜 ციტატების მუზეუმი",
+            #     value=(
+            #         "`!quote` (მესიჯზე Reply-ით) ან `!quote @user <ტექსტი>` — შენახვა\n"
+            #         "`!q [id]` — შემთხვევითი (ან კონკრეტული) ციტატა\n"
+            #         "`!quotes [გვერდი]` — ყველა ციტატა\n"
+            #         "`!who` — გამოიცანი ვინ თქვა (+150₾)"
+            #     ),
+            #     inline=False,
+            # )
             embed.add_field(
                 name="🤖 AI & სისტემა",
                 value=(
@@ -586,9 +600,9 @@ class FriendBotV2(commands.Bot):
             profile = self.store.get_user(ctx.guild.id, target.id)
             net_sign = "+" if profile.casino_net >= 0 else ""
             inv_lines = [
-                f"{SHOP_ITEMS[k]['name']} **×{qty}**"
+                f"{ALL_ITEMS[k]['name']} (`{k}`) **×{qty}**"
                 for k, qty in profile.items.items()
-                if k in SHOP_ITEMS and qty > 0
+                if k in ALL_ITEMS and qty > 0
             ]
             embed = discord.Embed(
                 title=f"💳 {target.display_name}-ის პროფილი",
@@ -647,12 +661,20 @@ class FriendBotV2(commands.Bot):
             reward = DAILY_BASE_REWARD + bonus
             profile.last_daily_date = today_str
             profile.balance += reward
+            drop_line = ""
+            if random.random() < DAILY_BONUS_DROP_CHANCE:
+                dropped = roll_bonus_drop()
+                profile.items[dropped] = profile.items.get(dropped, 0) + 1
+                drop_line = (
+                    f"\n🎁 **ბონუს Drop:** მიიღე {ALL_ITEMS[dropped]['name']} (`{dropped}`)! "
+                    "*(გამოიყენე ან გაყიდე `!sell`-ით)*"
+                )
             self.store.save()
 
             streak_txt = f" (🔥 სტრიქი: **{profile.daily_streak}** დღე, ბონუსი `+{bonus}{CURRENCY}`)" if bonus > 0 else ""
             await ctx.reply(
                 f"🎁 დაგერიცხა **+{reward:,}{CURRENCY}**{streak_txt}!\n"
-                f"💳 ახალი ბალანსი: **{profile.balance:,}{CURRENCY}**"
+                f"💳 ახალი ბალანსი: **{profile.balance:,}{CURRENCY}**{drop_line}"
             )
 
         @self.command(name="work", aliases=["მუშაობა"])
@@ -679,10 +701,17 @@ class FriendBotV2(commands.Bot):
             earned = random.randint(low, high)
             profile.balance += earned
             profile.last_work_at = now.isoformat(timespec="seconds")
+            drop_line = ""
+            if random.random() < WORK_BONUS_DROP_CHANCE:
+                dropped = roll_bonus_drop()
+                profile.items[dropped] = profile.items.get(dropped, 0) + 1
+                drop_line = (
+                    f"\n🎁 **იშვიათი ნაპოვნი:** იპოვე {ALL_ITEMS[dropped]['name']} (`{dropped}`)!"
+                )
             self.store.save()
             await ctx.reply(
                 f"💼 {job_desc} და გამოიმუშავე **+{earned:,}{CURRENCY}**!\n"
-                f"💳 ბალანსი: **{profile.balance:,}{CURRENCY}**"
+                f"💳 ბალანსი: **{profile.balance:,}{CURRENCY}**{drop_line}"
             )
 
         @self.command(name="pay", aliases=["give", "გადარიცხვა"])
@@ -736,13 +765,23 @@ class FriendBotV2(commands.Bot):
             robber.last_rob_at = now.isoformat(timespec="seconds")
             self.store.save()
 
-            # Check Shield counter-item
+            # Check Reflect Mirror first (double fine!), then Shield
+            if self.store.consume_item(ctx.guild.id, target.id, "reflect"):
+                fine = min(ROB_REFLECT_FINE, robber.balance)
+                self.store.adjust_balance(ctx.guild.id, ctx.author.id, -fine)
+                self.store.adjust_balance(ctx.guild.id, target.id, fine)
+                await ctx.reply(
+                    f"🪞 **{target.display_name}-ის სარკემ ძარცვა ორმაგად დაგიბრუნა!**\n"
+                    f"ჯარიმად გადაუხადე **`{fine:,}{CURRENCY}`** → {target.mention}-ს!"
+                )
+                return
+
             if self.store.consume_item(ctx.guild.id, target.id, "shield"):
                 fine = min(ROB_SHIELD_FINE, robber.balance)
                 self.store.adjust_balance(ctx.guild.id, ctx.author.id, -fine)
                 self.store.adjust_balance(ctx.guild.id, target.id, fine)
                 await ctx.reply(
-                    f"🛡️ **{target.display_name}-ის ძარცვის ფარი გააქტიურდა!**\n"
+                    f"🛡️ **{target.display_name}-ის დაცვის ფარი გააქტიურდა!**\n"
                     f"ჩავარდი და ჯარიმად გადაუხადე **`{fine:,}{CURRENCY}`** → {target.mention}-ს!"
                 )
                 return
@@ -791,41 +830,229 @@ class FriendBotV2(commands.Bot):
         @self.command(name="shop", aliases=["მაღაზია"])
         @commands.guild_only()
         async def shop_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            today_str = self.now().strftime("%Y-%m-%d")
+            stock = self.store.get_shop_stock(ctx.guild.id, today_str)
             embed = discord.Embed(
-                title="🛒 სერვერის მაღაზია",
-                description="საყიდლად დაწერე `!buy <კოდი>` (მაგ: `!buy shield`).",
+                title="🛒 სერვერის მაღაზია (დღიური ლიმიტით)",
+                description=(
+                    "საყიდლად: `!buy <კოდი>` • მარაგი ყოველდღე 00:00-ზე ივსება.\n"
+                    "თუ რამე გათავდა, შედი წევრების ბაზარზე (`!market`) ან გაცვალე (`!trade @user`)."
+                ),
                 color=0x3498DB,
             )
             for key, info in SHOP_ITEMS.items():
+                rem = stock.get(key, 0)
+                stock_badge = f"მარაგი: `{rem}/{info['daily_stock']}`" if rem > 0 else "🔴 ამოიწურა (`!market`)"
                 embed.add_field(
-                    name=f"{info['name']} — `{info['price']:,}{CURRENCY}`  (`{key}`)",
+                    name=f"{info['name']} — `{info['price']:,}{CURRENCY}` (`{key}`) • {stock_badge}",
                     value=info["description"],
                     inline=False,
                 )
+
+            exclusives = [
+                f"{info['name']} (`{k}`) — {info['description']}"
+                for k, info in ALL_ITEMS.items()
+                if info.get("price") is None
+            ]
+            embed.add_field(
+                name=f"🎁 საიდუმლო სკივრი (`!crate` — `{CRATE_PRICE:,}{CURRENCY}`) • ექსკლუზიური ნივთები:",
+                value="\n".join(exclusives),
+                inline=False,
+            )
+            embed.set_footer(text="წევრების ბაზარი: !market • გაყიდვა: !sell <item> <ფასი> • გაცვლა: !trade @user")
             await ctx.send(embed=embed)
 
         @self.command(name="buy", aliases=["ყიდვა"])
         @commands.guild_only()
         async def buy_cmd(ctx: commands.Context, item_key: str) -> None:
             assert ctx.guild is not None
-            key = item_key.strip().lower()
-            if key not in SHOP_ITEMS:
-                keys_str = ", ".join(f"`{k}`" for k in SHOP_ITEMS)
-                await ctx.reply(f"❌ ასეთი ნივთი არ არსებობს. აირჩიე: {keys_str}")
+            today_str = self.now().strftime("%Y-%m-%d")
+            ok, err, qty = self.store.buy_from_shop(ctx.guild.id, ctx.author.id, item_key, today_str)
+            if not ok:
+                await ctx.reply(f"❌ {err}")
                 return
+            key = item_key.strip().lower()
             info = SHOP_ITEMS[key]
-            price = int(info["price"])
+            stock = self.store.get_shop_stock(ctx.guild.id, today_str)
+            await ctx.reply(
+                f"✅ იყიდე **{info['name']}** `{info['price']:,}{CURRENCY}`-ად! "
+                f"(ინვენტარში: `×{qty}` • მაღაზიაში დარჩა: `{stock.get(key, 0)}/{info['daily_stock']}`)"
+            )
+
+        @self.command(name="crate", aliases=["სკივრი", "ყუთი"])
+        @commands.guild_only()
+        async def crate_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
             profile = self.store.get_user(ctx.guild.id, ctx.author.id)
-            if profile.balance < price:
+            if profile.balance < CRATE_PRICE:
                 await ctx.reply(
-                    f"❌ არასაკმარისი ბალანსი! `{info['name']}` ღირს `{price:,}{CURRENCY}` (გაქვს `{profile.balance:,}{CURRENCY}`)."
+                    f"❌ სკივრი ღირს `{CRATE_PRICE:,}{CURRENCY}` (გაქვს `{profile.balance:,}{CURRENCY}`)."
                 )
                 return
-            self.store.adjust_balance(ctx.guild.id, ctx.author.id, -price)
-            qty = self.store.add_item(ctx.guild.id, ctx.author.id, key, 1)
-            await ctx.reply(
-                f"✅ იყიდე **{info['name']}** `{price:,}{CURRENCY}`-ად! (ინვენტარში გაქვს: `×{qty}`)"
+            self.store.adjust_balance(ctx.guild.id, ctx.author.id, -CRATE_PRICE)
+            won_key = roll_crate_item()
+            qty = self.store.add_item(ctx.guild.id, ctx.author.id, won_key, 1)
+            info = ALL_ITEMS[won_key]
+            rarity_label, color = RARITY_STYLE.get(info.get("rarity", "common"), ("⚪ ჩვეულებრივი", 0x95A5A6))
+            new_bal = self.store.get_user(ctx.guild.id, ctx.author.id).balance
+
+            embed = discord.Embed(
+                title=f"🎁 სკივრი გაიხსნა — {info['name']}!",
+                description=(
+                    f"**იშვიათობა:** {rarity_label}\n"
+                    f"**კოდი:** `{won_key}` *(ინვენტარში გაქვს: `×{qty}`)*\n\n"
+                    f"{info['description']}\n\n"
+                    f"💡 შეგიძლია გაყიდო ბაზარზე (`!sell {won_key} <ფასი>`) ან გაცვალო (`!trade @user {won_key} ...`)!"
+                ),
+                color=color,
             )
+            embed.set_footer(text=f"ბალანსი: {new_bal:,}{CURRENCY} • შანსები: {format_crate_odds()[:180]}")
+            await ctx.send(embed=embed)
+
+        # ---- PLAYER MARKETPLACE & P2P TRADE ----
+        @self.command(name="market", aliases=["ბაზარი", "ah"])
+        @commands.guild_only()
+        async def market_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            mlist = self.store.market.get(ctx.guild.id, [])
+            if not mlist:
+                await ctx.reply(
+                    "🏪 წევრების ბაზარი ჯერ ცარიელია!\n"
+                    "დადე შენი ნივთი გასაყიდად: `!sell <კოდი> <ფასი>` (მაგ: `!sell shield 1100`)."
+                )
+                return
+            lines = []
+            for m in sorted(mlist, key=lambda x: x.price)[:15]:
+                info = ALL_ITEMS.get(m.item_key)
+                if info is None:
+                    continue
+                rarity_badge = " 💎" if info.get("rarity") == "rare" else (" 🌟" if info.get("rarity") == "epic" else "")
+                lines.append(
+                    f"`#{m.id}` {info['name']}{rarity_badge} (`{m.item_key}`) — "
+                    f"**{m.price:,}{CURRENCY}** • გამყიდველი: <@{m.seller_id}>"
+                )
+            embed = discord.Embed(
+                title="🏪 წევრების ბაზარი (P2P Market)",
+                description="\n".join(lines),
+                color=0x2ECC71,
+            )
+            embed.set_footer(text="ყიდვა: !buyitem <id> • გაყიდვა: !sell <item> <ფასი> • გაუქმება: !cancelsell <id>")
+            await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+        @self.command(name="sell", aliases=["გაყიდვა"])
+        @commands.guild_only()
+        async def sell_cmd(ctx: commands.Context, item_key: str, price: int) -> None:
+            assert ctx.guild is not None
+            listing, err = self.store.create_listing(ctx.guild.id, ctx.author.id, item_key, price, self.now())
+            if listing is None:
+                await ctx.reply(f"❌ {err}")
+                return
+            info = ALL_ITEMS[listing.item_key]
+            await ctx.reply(
+                f"🏷️ დაიდო ბაზარზე `#{listing.id}`: **{info['name']}** (`{listing.item_key}`) — "
+                f"**{listing.price:,}{CURRENCY}**!\n"
+                f"სხვები იყიდიან `!buyitem {listing.id}`-ით, გასაუქმებლად: `!cancelsell {listing.id}`."
+            )
+
+        @self.command(name="buyitem", aliases=["mbuy", "ბაზრიდანყიდვა"])
+        @commands.guild_only()
+        async def buyitem_cmd(ctx: commands.Context, listing_id: int) -> None:
+            assert ctx.guild is not None
+            ok, err, listing = self.store.buy_listing(ctx.guild.id, listing_id, ctx.author.id)
+            if not ok or listing is None:
+                await ctx.reply(f"❌ {err}")
+                return
+            info = ALL_ITEMS[listing.item_key]
+            await ctx.reply(
+                f"🤝 {ctx.author.mention}-მ იყიდა **{info['name']}** (`{listing.item_key}`) "
+                f"**{listing.price:,}{CURRENCY}**-ად <@{listing.seller_id}>-სგან!",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        @self.command(name="cancelsell", aliases=["unsell", "გაუქმებაბაზრის"])
+        @commands.guild_only()
+        async def cancelsell_cmd(ctx: commands.Context, listing_id: int) -> None:
+            assert ctx.guild is not None
+            is_admin = isinstance(ctx.author, discord.Member) and ctx.author.guild_permissions.administrator
+            ok, err, listing = self.store.cancel_listing(ctx.guild.id, listing_id, ctx.author.id, is_admin=is_admin)
+            if not ok or listing is None:
+                await ctx.reply(f"❌ {err}")
+                return
+            info = ALL_ITEMS[listing.item_key]
+            await ctx.reply(
+                f"↩️ განცხადება `#{listing.id}` გაუქმდა — **{info['name']}** დაბრუნდა ინვენტარში."
+            )
+
+        @self.command(name="trade", aliases=["გაცვლა", "ვაჭრობა"])
+        @commands.guild_only()
+        async def trade_cmd(
+            ctx: commands.Context,
+            target: discord.Member,
+            offer_item_raw: str,
+            want_raw: str,
+        ) -> None:
+            assert ctx.guild is not None
+            if target.bot or target.id == ctx.author.id:
+                await ctx.reply("❌ საკუთარ თავთან ან ბოტთან ვერ ივაჭრებ.")
+                return
+
+            offer_item = offer_item_raw.strip().lower()
+            if offer_item not in ALL_ITEMS:
+                keys_str = ", ".join(f"`{k}`" for k in ALL_ITEMS)
+                await ctx.reply(f"❌ უცნობი ნივთი `{offer_item}`. კოდები: {keys_str}")
+                return
+
+            sender_prof = self.store.get_user(ctx.guild.id, ctx.author.id)
+            if sender_prof.items.get(offer_item, 0) <= 0:
+                await ctx.reply(f"❌ ინვენტარში არ გაქვს **{ALL_ITEMS[offer_item]['name']}** (`{offer_item}`).")
+                return
+
+            cleaned_want = want_raw.strip().lower().replace(",", "").replace("_", "").replace(CURRENCY, "")
+            ask_coins: Optional[int] = None
+            ask_item: Optional[str] = None
+
+            if cleaned_want.isdigit():
+                ask_coins = int(cleaned_want)
+                if ask_coins < 1:
+                    await ctx.reply("❌ ფასი მინიმუმ `1₾` უნდა იყოს.")
+                    return
+                recv_bal = self.store.get_user(ctx.guild.id, target.id).balance
+                if recv_bal < ask_coins:
+                    await ctx.reply(
+                        f"❌ {target.display_name}-ს არ ჰყოფნის `{ask_coins:,}{CURRENCY}` (აქვს `{recv_bal:,}{CURRENCY}`)."
+                    )
+                    return
+            elif cleaned_want in ALL_ITEMS:
+                ask_item = cleaned_want
+                recv_prof = self.store.get_user(ctx.guild.id, target.id)
+                if recv_prof.items.get(ask_item, 0) <= 0:
+                    await ctx.reply(
+                        f"❌ {target.display_name}-ს ინვენტარში არ აქვს **{ALL_ITEMS[ask_item]['name']}** (`{ask_item}`)."
+                    )
+                    return
+            else:
+                await ctx.reply(
+                    "❌ მესამე არგუმენტი უნდა იყოს ფასი ან ნივთის კოდი.\n"
+                    "მაგ: `!trade @user shield 1200` (ფულზე) ან `!trade @user lawyer shield` (ბარტერი)."
+                )
+                return
+
+            view = TradeOfferView(
+                store=self.store,
+                guild_id=ctx.guild.id,
+                sender=ctx.author,
+                receiver=target,
+                offer_item=offer_item,
+                ask_coins=ask_coins,
+                ask_item=ask_item,
+            )
+            msg = await ctx.send(
+                content=target.mention,
+                embed=view.build_offer_embed(),
+                view=view,
+            )
+            view.message = msg
 
         @self.command(name="setnick", aliases=["ნიკი"])
         @commands.guild_only()
@@ -851,28 +1078,77 @@ class FriendBotV2(commands.Bot):
             self.store.consume_item(ctx.guild.id, ctx.author.id, "nick")
             await ctx.reply(f"🏷️ {target.mention}-ს ნიკნეიმი შეიცვალა → **`{cleaned_nick}`**!")
 
-        @self.command(name="jail", aliases=["ციხე"])
-        @commands.guild_only()
-        async def jail_cmd(ctx: commands.Context, target: discord.Member) -> None:
+        async def _execute_jail(
+            ctx: commands.Context,
+            target: discord.Member,
+            item_key: str,
+            minutes: int,
+        ) -> None:
             assert ctx.guild is not None
             if target.id == ctx.author.id:
                 await ctx.reply("❌ საკუთარ თავს ციხეში ვერ ჩასვამ.")
                 return
             profile = self.store.get_user(ctx.guild.id, ctx.author.id)
-            if profile.items.get("jail", 0) <= 0:
-                await ctx.reply("❌ ციხის ბილეთი არ გაქვს! იყიდე მაღაზიაში: `!buy jail`.")
+            if profile.items.get(item_key, 0) <= 0:
+                hint = "`!buy jail`" if item_key == "jail" else "`!crate` ან `!market`"
+                await ctx.reply(f"❌ **{ALL_ITEMS[item_key]['name']}** არ გაქვს! იშოვე: {hint}.")
                 return
             ok, reason = _can_bot_moderate(ctx.guild, target, "moderate_members")
             if not ok:
                 await ctx.reply(f"❌ {reason} *(ბილეთი არ დახარჯულა)*")
                 return
+
+            # 1) Check Reflect Mirror (bounces timeout back onto attacker!)
+            if self.store.consume_item(ctx.guild.id, target.id, "reflect"):
+                self.store.consume_item(ctx.guild.id, ctx.author.id, item_key)
+                bounced = False
+                if isinstance(ctx.author, discord.Member):
+                    can_bounce, _ = _can_bot_moderate(ctx.guild, ctx.author, "moderate_members")
+                    if can_bounce:
+                        try:
+                            await ctx.author.timeout(timedelta(minutes=1), reason=f"Reflected {item_key} by {target}")
+                            bounced = True
+                        except discord.HTTPException:
+                            bounced = False
+                if bounced:
+                    await ctx.reply(
+                        f"🪞 **{target.mention}-ის სარკემ ციხის ბილეთი უკან აისხლიტა!**\n"
+                        f"🔨 {ctx.author.mention} თვითონ წავიდა **1-წუთიან ციხეში**!"
+                    )
+                else:
+                    await ctx.reply(
+                        f"🪞 **{target.mention}-ის სარკემ ციხის ბილეთი გაანადგურა!** timeout დაიბლოკა."
+                    )
+                return
+
+            # 2) Check Shield (blocks timeout completely!)
+            if self.store.consume_item(ctx.guild.id, target.id, "shield"):
+                self.store.consume_item(ctx.guild.id, ctx.author.id, item_key)
+                await ctx.reply(
+                    f"🛡️ **{target.mention}-ის დაცვის ფარმა {minutes}-წუთიანი ციხე დაბლოკა!**\n"
+                    f"ბილეთი დაიხარჯა, timeout კი გაუქმდა."
+                )
+                return
+
             try:
-                await target.timeout(timedelta(minutes=1), reason=f"!jail ticket by {ctx.author}")
+                await target.timeout(timedelta(minutes=minutes), reason=f"!{item_key} ticket by {ctx.author}")
             except discord.HTTPException:
                 await ctx.reply("❌ timeout-ის დადება ვერ მოხერხდა *(ბილეთი არ დახარჯულა)*.")
                 return
-            self.store.consume_item(ctx.guild.id, ctx.author.id, "jail")
-            await ctx.reply(f"🔨 {target.mention} გაიგზავნა 1-წუთიან ციხეში {ctx.author.mention}-ის ბილეთით!")
+            self.store.consume_item(ctx.guild.id, ctx.author.id, item_key)
+            await ctx.reply(
+                f"🔨 {target.mention} გაიგზავნა **{minutes}-წუთიან ციხეში** {ctx.author.mention}-ის ბილეთით!"
+            )
+
+        @self.command(name="jail", aliases=["ციხე"])
+        @commands.guild_only()
+        async def jail_cmd(ctx: commands.Context, target: discord.Member) -> None:
+            await _execute_jail(ctx, target, "jail", 1)
+
+        @self.command(name="superjail", aliases=["ვიპციხე"])
+        @commands.guild_only()
+        async def superjail_cmd(ctx: commands.Context, target: discord.Member) -> None:
+            await _execute_jail(ctx, target, "superjail", 5)
 
         # ---- CASINO & DUELS & BETS ----
         @self.command(name="bj", aliases=["blackjack", "ბლექჯეკი"])
@@ -920,11 +1196,14 @@ class FriendBotV2(commands.Bot):
 
             if payout > 0:
                 profit = payout - bet
-                new_bal = self.store.adjust_balance(ctx.guild.id, ctx.author.id, payout)
+                self.store.adjust_balance(ctx.guild.id, ctx.author.id, payout)
                 self.store.record_casino_result(ctx.guild.id, ctx.author.id, profit)
+                lucky_bonus = self.store.apply_lucky_bonus(ctx.guild.id, ctx.author.id, profit)
+                lucky_txt = f"\n🍀 *იღბლიანმა თილისმამ მოგებას **+{lucky_bonus:,}{CURRENCY}** დაამატა!*" if lucky_bonus > 0 else ""
+                new_bal = self.store.get_user(ctx.guild.id, ctx.author.id).balance
                 embed = discord.Embed(
                     title=f"🎡 რულეტკა — დაჯდა {dot} **{rolled}**!",
-                    description=f"🏆 მოიგე **+{profit:,}{CURRENCY}** (სულ დაგერიცხა `{payout:,}{CURRENCY}`)!",
+                    description=f"🏆 მოიგე **+{profit:,}{CURRENCY}** (სულ დაგერიცხა `{payout:,}{CURRENCY}`)!{lucky_txt}",
                     color=0x57F287,
                 )
             else:
@@ -957,11 +1236,14 @@ class FriendBotV2(commands.Bot):
             landed_ka = "არიოლი 🪙" if landed == "heads" else "რეშკა 🪙"
 
             if landed == chosen:
-                new_bal = self.store.adjust_balance(ctx.guild.id, ctx.author.id, bet * 2)
+                self.store.adjust_balance(ctx.guild.id, ctx.author.id, bet * 2)
                 self.store.record_casino_result(ctx.guild.id, ctx.author.id, bet)
+                lucky_bonus = self.store.apply_lucky_bonus(ctx.guild.id, ctx.author.id, bet)
+                lucky_txt = f"\n🍀 *იღბლიანმა თილისმამ მოგებას **+{lucky_bonus:,}{CURRENCY}** დაამატა!*" if lucky_bonus > 0 else ""
+                new_bal = self.store.get_user(ctx.guild.id, ctx.author.id).balance
                 embed = discord.Embed(
                     title=f"🪙 მონეტა — დაჯდა {landed_ka}",
-                    description=f"🎉 მოიგე **+{bet:,}{CURRENCY}**!",
+                    description=f"🎉 მოიგე **+{bet:,}{CURRENCY}**!{lucky_txt}",
                     color=0x57F287,
                 )
             else:

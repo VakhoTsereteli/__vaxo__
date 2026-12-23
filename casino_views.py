@@ -131,8 +131,10 @@ class BlackjackView(discord.ui.View):
             profit = payout - self.bet
             self.store.adjust_balance(self.guild_id, self.player.id, payout)
             self.store.record_casino_result(self.guild_id, self.player.id, profit)
+            lucky_bonus = self.store.apply_lucky_bonus(self.guild_id, self.player.id, profit)
+            lucky_txt = f"\n🍀 *იღბლიანმა თილისმამ მოგებას **+{lucky_bonus:,}{CURRENCY}** დაამატა!*" if lucky_bonus > 0 else ""
             return self.build_embed(
-                f"🎉 **BLACKJACK!** მოიგე **+{profit:,}{CURRENCY}** (სულ დაგერიცხა `{payout:,}{CURRENCY}`)!",
+                f"🎉 **BLACKJACK!** მოიგე **+{profit:,}{CURRENCY}** (სულ დაგერიცხა `{payout:,}{CURRENCY}`)!{lucky_txt}",
                 color=0x57F287,
             )
 
@@ -148,8 +150,10 @@ class BlackjackView(discord.ui.View):
             payout = self.bet * 2
             self.store.adjust_balance(self.guild_id, self.player.id, payout)
             self.store.record_casino_result(self.guild_id, self.player.id, self.bet)
+            lucky_bonus = self.store.apply_lucky_bonus(self.guild_id, self.player.id, self.bet)
+            lucky_txt = f"\n🍀 *იღბლიანმა თილისმამ მოგებას **+{lucky_bonus:,}{CURRENCY}** დაამატა!*" if lucky_bonus > 0 else ""
             reason = f"დილერი გადაცდა 21-ს ({d_val})" if d_val > 21 else f"{p_val} vs {d_val}"
-            return self.build_embed(f"🏆 **მოიგე +{self.bet:,}{CURRENCY}!** ({reason})", color=0x57F287)
+            return self.build_embed(f"🏆 **მოიგე +{self.bet:,}{CURRENCY}!** ({reason}){lucky_txt}", color=0x57F287)
 
         if p_val == d_val:
             self.store.adjust_balance(self.guild_id, self.player.id, self.bet)
