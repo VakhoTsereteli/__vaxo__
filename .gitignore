@@ -7,3 +7,6 @@ bot_state.json
 yap_stats.json
 yap_stats.json.tmp
 stats_history/
+v2_data.json
+v2_data.json.tmp
+v2_history/

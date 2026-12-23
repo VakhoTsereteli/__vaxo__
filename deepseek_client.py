@@ -28,9 +28,9 @@ _SKIP_RE = re.compile(r"^[\"'`*\s]*SKIP[\"'`*\s.!]*$", re.IGNORECASE)
 
 SELF_HARM_RE = re.compile(
     r"(?<!\w)(?:"
-    r"თვითმკვლელ\w*|თვითდაზიან\w*|თავის\s+მოკვლ\w*|თავს?\s+მოვიკლ\w*|თავს?\s+იკლავ\w*"
+    r"თვითმკვლელ\w*|თვითდაზიან\w*|თავის\s+მოკვლ\w*|თავ(?:ი|ს)?\s+მოვიკლ\w*|თავ(?:ი|ს)?\s+იკლავ\w*"
     r"|სიცოცხლის\s+დასრულ\w*|მინდა\s+მოვკვდე|აღარ\s+მინდა\s+სიცოცხლე"
-    r"|tvitmkvlel\w*|tvitdazian\w*|tavis\s+mokvl\w*|tavi?\s+movikl\w*"
+    r"|tvitmkvlel\w*|tvitdazian\w*|tavis\s+mokvl\w*|tav(?:i|s)?\s+movikl\w*"
     r"|suicid\w*|kill\s+myself|end\s+my\s+life|self[\s\-]?harm|want\s+to\s+die|wanna\s+die|kms|kys"
     r")(?!\w)",
     re.IGNORECASE,

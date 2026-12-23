@@ -1,2588 +1,1548 @@
+"""Discord Bot v2.0 — Casino, Economy, Friend Bets, AI Court & Quote Museum.
+
+Zero unsolicited chat spam: responds only to explicit commands/buttons plus a
+single concise daily recap at 23:59 (Asia/Tbilisi), archived to v2_history/.
+"""
+
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import random
 import re
-from collections import deque
-from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
-from typing import Optional, Sequence
-from zoneinfo import ZoneInfo
+from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from casino_views import (
+    WORK_JOBS,
+    BlackjackView,
+    DuelView,
+    PredictionView,
+    build_prediction_embed,
+    evaluate_roulette,
+    hand_value,
+    parse_coin_side,
+    parse_roulette_choice,
+    roulette_color,
+)
+from court_views import (
+    JUDGE_SYSTEM_PROMPT,
+    CourtTrialView,
+    WhoSaidItView,
+    build_quote_embed,
+    pick_who_said_it_round,
+)
 from deepseek_client import (
-    AIUsageState,
     DEFAULT_DEEPSEEK_BASE_URL,
-    DEFAULT_DEEPSEEK_GIF_MODEL,
     DEFAULT_DEEPSEEK_MODEL,
     SELF_HARM_SUPPORT_MESSAGE,
     DeepSeekClient,
     contains_self_harm_signal,
 )
-from gif_client import GifSearchClient
-from random_templates import (
-    DAILY_DEBATE_QUESTIONS,
-    DEAD_CHAT_MESSAGES,
-    ESSAY_ROAST_REPLIES,
-    FAKE_SYSTEM_PANIC_MESSAGES,
-    GENERAL_ROAST_REPLIES,
-    HOROSCOPE_VIBE_MESSAGES,
-    KEYWORD_TRIGGERS,
-    LATE_NIGHT_REPLIES,
-    RANDOM_REACTION_EMOJIS,
+from scapegoat_views import (
+    ASM_WORK_JOBS,
+    DEFAULT_ASM_PROJECTS,
+    DEFAULT_BLAME_REASONS,
+    DEFAULT_SCAPEGOAT_NAME,
+    DEFAULT_SCAPEGOAT_USER_ID,
+    AsmTicketView,
+    BlameOrderView,
+    pick_asm_punishment,
 )
-from special_target import (
-    CAPTCHA_SPECS,
-    DEFAULT_VIP_TARGET_USER_ID,
-    VIP_AI_DETECTOR_TEMPLATES,
-    VIP_ANTI_PURIST_SYSTEM_PROMPT,
-    VIP_COMMAND_WATERMARKS,
-    VIP_CRASH_LOGS,
-    VIP_ENTRANCE_ALERTS,
-    VIP_REACTION_EMOJIS,
-    VIP_TECH_TRIGGERS,
-    VIS_AR_MOSVLIA_RE,
-    VIS_AR_MOSVLIA_REPLIES,
-    CaptchaSpec,
-    check_captcha_answer,
-    format_incident_report,
-)
-
-BASE_DIR = Path(__file__).resolve().parent
-STATS_FILE = BASE_DIR / "yap_stats.json"
-HISTORY_DIR = BASE_DIR / "stats_history"
-
-MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(<?(?:https?://|www\.)[^)\s]+>?\)", re.IGNORECASE)
-URL_RE = re.compile(r"<?(?:https?://|www\.)\S+>?", re.IGNORECASE)
-CUSTOM_EMOJI_RE = re.compile(r"<a?:\w+:\d+>")
-MENTION_RE = re.compile(r"<(?:@!?|@&|#)\d+>")
-TIMESTAMP_RE = re.compile(r"<t:\d+(?::[tTdDfFR])?>")
-EMOJI_MOD_RE = re.compile(r"[\ufe0e\ufe0f\u20e3\U0001f3fb-\U0001f3ff]")
-ZWJ_SEQ_RE = re.compile(r"(?:.\u200d)+.")
-FLAG_RE = re.compile(r"[\U0001f1e6-\U0001f1ff]{2}")
-WHITESPACE_RE = re.compile(r"\s+")
-
-_SIX_PART = r"(?:6|s+i+(?:x+|q+s+|k+s+)|ს+ი+(?:ქ+|კ+)ს+|ე+ქ+ვ+ს+ი*|e+(?:q|k)+v+s+i*)"
-_SEVEN_PART = r"(?:7|s+e+v+e+n+|ს+ე+ვ+ე+ნ+ი*|შ+ვ+ი+დ+ი*|sh+v+i+d+i*)"
-SIX_SEVEN_RE = re.compile(
-    rf"(?<!\w)(?:"
-    rf"{_SIX_PART}[\s\-–—/.,:'’_]*{_SEVEN_PART}"
-    rf"|s+i+x+t+y+[\s\-–—]*s+e+v+e+n+"
-    rf"|ს+ა+მ+ო+ც+დ+ა+შ+ვ+ი+დ+ი*"
-    rf"|s+a+m+o+c+d+a+sh+v+i+d+i*"
-    rf")(?!\w)",
-    re.IGNORECASE,
-)
-
-SIX_SEVEN_REPLIES = (
-    "🤷‍♂️ **SIXXX-SEVEEEN!** (დღეს: **{user_daily}-ჯერ** | სერვერზე დღეს: **{guild_daily}**)",
-    "🙌 **6-7!!** (დღეს {user_daily}-ეჯერ | სერვერზე დღეს: **{guild_daily}**)",
-    "🏀 **Six-Seven!** LaMelo ამაყობს შენით (დღეს: **{user_daily}-ჯერ** | სულ: {user_total})",
-)
-
-DEFAULT_SIX_SEVEN_HATER_IDS = frozenset({382832082851725312})
-
-SIX_SEVEN_HATER_REPLIES = (
-    "# 🚨🚨🚨 სასწრაფო განგაში! ისტორიული მომენტი! 🚨🚨🚨\n"
-    "## 📸 {mention}-მ, ვინც 6-7-ს ვერ იტანს, თვითონ დაწერა **SIX-SEVEN**!! 💀🎺🎉\n\n"
-    "🙌 **დაიჭირეთ, დაასქრინეთ, არქივში შეინახეთ!**\n"
-    "🏀 LaMelo Ball ფეხზე ადგა და ტაშს უკრავს! 👏\n"
-    "📊 ჩავარდნების მთვლელი — დღეს: **{user_daily}-ჯერ** | სულ ისტორიაში: **{user_total}-ჯერ** *(სერვერზე დღეს: {guild_daily})*",
-    "# 🎺🔥 BREAKING NEWS: მოღალატე გამოვლინდა! 🔥🎺\n"
-    "## 😱 {mention} „ვერ ვიტან 6-7-ს“ → და მაინც დაწერა **6-7**!! 🤷‍♂️🎆\n\n"
-    "📸 **ყველამ დაასქრინეთ სანამ წაშლის!**\n"
-    "🏆 ოფიციალურად მიღებულია **6-7 Brainrot კლუბში** 👑\n"
-    "📊 დღეს: **{user_daily}-ჯერ** | სულ ისტორიაში: **{user_total}-ჯერ** *(სერვერზე დღეს: {guild_daily})*",
-    "# 🎆🚨 კედელზე გასაკრავი მომენტი! 🚨🎆\n"
-    "## 💀 {mention}-მ თავისივე პრინციპებს უღალატა და დაწერა **SIXXX-SEVEEEN**!! 🗣️🔥\n\n"
-    "🚨 **სერვერზე საგანგებო მდგომარეობა გამოცხადდა!**\n"
-    "🎉 სიძულვილიდან სიყვარულამდე ერთი `6-7` ყოფილა 😂\n"
-    "📊 დღეს: **{user_daily}-ჯერ** | სულ ისტორიაში: **{user_total}-ჯერ** *(სერვერზე დღეს: {guild_daily})*",
-)
-
-SIX_SEVEN_HATER_REACTIONS = ("🚨", "📸", "6️⃣", "7️⃣")
-
-MAX_PRIZE_TIMEOUT_MINUTES = 10
-
-MEDALS = ("🥇", "🥈", "🥉")
+from v2_store import CURRENCY, SHOP_ITEMS, DailyRecapStats, V2Store
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
-logger = logging.getLogger("yap-leaderboard-bot")
+logger = logging.getLogger("bot-v2")
+
+MIN_BET = 10
+DAILY_BASE_REWARD = 500
+DAILY_STREAK_STEP = 50
+DAILY_STREAK_MAX_BONUS = 350
+WORK_COOLDOWN_SECONDS = 30 * 60
+ROB_COOLDOWN_SECONDS = 60 * 60
+SUE_COOLDOWN_SECONDS = 60
+BLAME_COOLDOWN_SECONDS = 30
+ASM_COOLDOWN_SECONDS = 30
+ROB_SHIELD_FINE = 250
 
 
-def _parse_optional_int(value: Optional[str]) -> Optional[int]:
-    if not value or not value.strip():
+def next_daily_run(now: datetime, hour: int, minute: int) -> datetime:
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target
+
+
+def current_round_date_label(now: datetime, announce_hour: int) -> str:
+    """Labels the daily recap archive YYYY-MM-DD (shifts back 1 day only if recap is after midnight)."""
+    if announce_hour < 12:
+        return (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    return now.strftime("%Y-%m-%d")
+
+
+def parse_bet_amount(raw: str, balance: int, min_bet: int = MIN_BET) -> tuple[Optional[int], str]:
+    """Parses numeric bet, 'all'/'ყველა', or 'half'/'ნახევარი'."""
+    cleaned = raw.strip().lower().replace(",", "").replace("_", "").replace(CURRENCY, "")
+    if cleaned in {"all", "max", "ყველა", "მთლიანი"}:
+        amount = balance
+    elif cleaned in {"half", "ნახევარი"}:
+        amount = balance // 2
+    elif cleaned.isdigit():
+        amount = int(cleaned)
+    else:
+        return None, f"მიუთითე სწორი თანხა (მაგ: `100`, `half` ან `all`)."
+
+    if amount < min_bet:
+        return None, f"მინიმალური ფსონი არის `{min_bet:,}{CURRENCY}`."
+    if amount > balance:
+        return None, f"არასაკმარისი ბალანსი (გაქვს `{balance:,}{CURRENCY}`)."
+    return amount, ""
+
+
+def format_duration_short(seconds: int) -> str:
+    seconds = max(1, int(seconds))
+    mins, secs = divmod(seconds, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours} სთ {mins} წთ"
+    if mins > 0:
+        return f"{mins} წთ {secs} წმ"
+    return f"{secs} წმ"
+
+
+def _parse_yes_no_side(raw: str) -> Optional[str]:
+    cleaned = raw.strip().lower()
+    if cleaned in {"yes", "y", "კი", "ki", "დიახ"}:
+        return "yes"
+    if cleaned in {"no", "n", "არა", "ara"}:
+        return "no"
+    return None
+
+
+def _parse_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _parse_optional_int_env(name: str) -> Optional[int]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
         return None
     try:
-        return int(value.strip())
-    except ValueError as exc:
-        raise ValueError(f"Expected integer ID, got: {value!r}") from exc
+        return int(raw)
+    except ValueError:
+        return None
 
 
-def _parse_int_range(value: Optional[str], default: int, min_value: int, max_value: int) -> int:
-    parsed = default if (not value or not value.strip()) else int(value.strip())
-    return max(min_value, min(parsed, max_value))
-
-
-def _parse_float_range(value: Optional[str], default: float, min_value: float, max_value: float) -> float:
-    parsed = default if (not value or not value.strip()) else float(value.strip())
-    return max(min_value, min(parsed, max_value))
-
-
-def _parse_bool(value: Optional[str], default: bool) -> bool:
-    if value is None or not value.strip():
-        return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _parse_id_set(value: Optional[str]) -> set[int]:
-    if not value or not value.strip():
-        return set()
-    ids: set[int] = set()
-    for part in value.split(","):
-        cleaned = part.strip()
-        if cleaned:
-            ids.add(int(cleaned))
-    return ids
-
-
-@dataclass(frozen=True)
-class BotConfig:
-    token: str
-    announce_hour: int
-    announce_minute: int
-    timezone: str
-    yap_min_chars: int
-    ignore_user_ids: set[int]
-    six_seven_hater_ids: set[int]
-    announce_channel_id: Optional[int]
-    random_features_enabled: bool = True
-    random_reply_cooldown_minutes: int = 5
-    random_reply_chance: float = 0.20
-    random_keyword_chance: float = 0.80
-    random_essay_min_chars: int = 180
-    random_essay_chance: float = 0.65
-    random_late_night_chance: float = 0.45
-    random_reaction_chance: float = 0.15
-    random_reaction_cooldown_minutes: int = 2
-    dead_chat_hours: int = 4
-    spontaneous_daily_enabled: bool = True
-    deepseek_api_key: str = ""
-    deepseek_model: str = DEFAULT_DEEPSEEK_MODEL
-    deepseek_gif_model: str = DEFAULT_DEEPSEEK_GIF_MODEL
-    deepseek_base_url: str = DEFAULT_DEEPSEEK_BASE_URL
-    deepseek_max_output_tokens: int = 120
-    deepseek_daily_token_limit: int = 50_000
-    deepseek_monthly_token_limit: int = 500_000
-    deepseek_user_daily_request_limit: int = 12
-    deepseek_user_daily_token_limit: int = 4_000
-    deepseek_context_messages: int = 4
-    deepseek_user_cooldown_seconds: int = 15
-    deepseek_random_reply_ratio: float = 0.50
-    vip_target_user_id: Optional[int] = DEFAULT_VIP_TARGET_USER_ID
-    vip_reply_cooldown_minutes: int = 4
-    vip_entrance_hours: int = 3
-    vip_reaction_chance: float = 0.25
-    vip_reaction_cooldown_minutes: int = 3
-    vip_captcha_daily_max: int = 2
-    giphy_api_key: str = ""
-    klipy_api_key: str = ""
-    ai_gif_enabled: bool = True
-    ai_gif_chance: float = 0.12
-    ai_gif_cooldown_minutes: int = 10
-
-    @classmethod
-    def from_env(cls) -> BotConfig:
-        load_dotenv(BASE_DIR / ".env")
-        token = (os.getenv("DISCORD_TOKEN") or "").strip()
-        if not token:
-            raise RuntimeError("DISCORD_TOKEN არ არის მითითებული .env ფაილში.")
-
-        tz_name = (os.getenv("TIMEZONE") or "Asia/Tbilisi").strip()
-        # Validate timezone eagerly
-        ZoneInfo(tz_name)
-
-        ignore_raw = os.getenv("IGNORE_USER_IDS") or os.getenv("IMMUNE_USER_IDS")
-        haters_raw = os.getenv("SIX_SEVEN_HATER_IDS")
-        hater_ids = (
-            _parse_id_set(haters_raw)
-            if (haters_raw is not None and haters_raw.strip())
-            else set(DEFAULT_SIX_SEVEN_HATER_IDS)
-        )
-        vip_raw = os.getenv("VIP_TARGET_USER_ID")
-        if vip_raw is None or not vip_raw.strip():
-            vip_target_id: Optional[int] = DEFAULT_VIP_TARGET_USER_ID
-        elif vip_raw.strip().lower() in {"0", "none", "off", "false"}:
-            vip_target_id = None
-        else:
-            vip_target_id = int(vip_raw.strip())
-
-        return cls(
-            token=token,
-            announce_hour=_parse_int_range(os.getenv("ANNOUNCE_HOUR"), default=23, min_value=0, max_value=23),
-            announce_minute=_parse_int_range(os.getenv("ANNOUNCE_MINUTE"), default=59, min_value=0, max_value=59),
-            timezone=tz_name,
-            yap_min_chars=_parse_int_range(os.getenv("YAP_MIN_CHARS"), default=1, min_value=1, max_value=100_000),
-            ignore_user_ids=_parse_id_set(ignore_raw),
-            six_seven_hater_ids=hater_ids,
-            announce_channel_id=_parse_optional_int(os.getenv("ANNOUNCE_CHANNEL_ID")),
-            random_features_enabled=_parse_bool(os.getenv("RANDOM_FEATURES_ENABLED"), default=True),
-            random_reply_cooldown_minutes=_parse_int_range(
-                os.getenv("RANDOM_REPLY_COOLDOWN_MINUTES"), default=5, min_value=0, max_value=1440
-            ),
-            random_reply_chance=_parse_float_range(
-                os.getenv("RANDOM_REPLY_CHANCE"), default=0.20, min_value=0.0, max_value=1.0
-            ),
-            random_keyword_chance=_parse_float_range(
-                os.getenv("RANDOM_KEYWORD_CHANCE"), default=0.80, min_value=0.0, max_value=1.0
-            ),
-            random_essay_min_chars=_parse_int_range(
-                os.getenv("RANDOM_ESSAY_MIN_CHARS"), default=180, min_value=50, max_value=4000
-            ),
-            random_essay_chance=_parse_float_range(
-                os.getenv("RANDOM_ESSAY_CHANCE"), default=0.65, min_value=0.0, max_value=1.0
-            ),
-            random_late_night_chance=_parse_float_range(
-                os.getenv("RANDOM_LATE_NIGHT_CHANCE"), default=0.45, min_value=0.0, max_value=1.0
-            ),
-            random_reaction_chance=_parse_float_range(
-                os.getenv("RANDOM_REACTION_CHANCE"), default=0.15, min_value=0.0, max_value=1.0
-            ),
-            random_reaction_cooldown_minutes=_parse_int_range(
-                os.getenv("RANDOM_REACTION_COOLDOWN_MINUTES"), default=2, min_value=0, max_value=1440
-            ),
-            dead_chat_hours=_parse_int_range(
-                os.getenv("DEAD_CHAT_HOURS"), default=4, min_value=1, max_value=72
-            ),
-            spontaneous_daily_enabled=_parse_bool(os.getenv("SPONTANEOUS_DAILY_ENABLED"), default=True),
-            deepseek_api_key=(os.getenv("DEEPSEEK_API_KEY") or "").strip(),
-            deepseek_model=(os.getenv("DEEPSEEK_MODEL") or DEFAULT_DEEPSEEK_MODEL).strip(),
-            deepseek_gif_model=(os.getenv("DEEPSEEK_GIF_MODEL") or DEFAULT_DEEPSEEK_GIF_MODEL).strip(),
-            deepseek_base_url=(os.getenv("DEEPSEEK_BASE_URL") or DEFAULT_DEEPSEEK_BASE_URL).strip(),
-            deepseek_max_output_tokens=_parse_int_range(
-                os.getenv("DEEPSEEK_MAX_OUTPUT_TOKENS"), default=120, min_value=16, max_value=1000
-            ),
-            deepseek_daily_token_limit=_parse_int_range(
-                os.getenv("DEEPSEEK_DAILY_TOKEN_LIMIT"), default=50_000, min_value=0, max_value=50_000_000
-            ),
-            deepseek_monthly_token_limit=_parse_int_range(
-                os.getenv("DEEPSEEK_MONTHLY_TOKEN_LIMIT"), default=500_000, min_value=0, max_value=500_000_000
-            ),
-            deepseek_user_daily_request_limit=_parse_int_range(
-                os.getenv("DEEPSEEK_USER_DAILY_REQUEST_LIMIT"), default=12, min_value=0, max_value=10_000
-            ),
-            deepseek_user_daily_token_limit=_parse_int_range(
-                os.getenv("DEEPSEEK_USER_DAILY_TOKEN_LIMIT"), default=4_000, min_value=0, max_value=5_000_000
-            ),
-            deepseek_context_messages=_parse_int_range(
-                os.getenv("DEEPSEEK_CONTEXT_MESSAGES"), default=4, min_value=0, max_value=20
-            ),
-            deepseek_user_cooldown_seconds=_parse_int_range(
-                os.getenv("DEEPSEEK_USER_COOLDOWN_SECONDS"), default=15, min_value=0, max_value=3600
-            ),
-            deepseek_random_reply_ratio=_parse_float_range(
-                os.getenv("DEEPSEEK_RANDOM_REPLY_RATIO"), default=0.50, min_value=0.0, max_value=1.0
-            ),
-            vip_target_user_id=vip_target_id,
-            vip_reply_cooldown_minutes=_parse_int_range(
-                os.getenv("VIP_REPLY_COOLDOWN_MINUTES"), default=4, min_value=0, max_value=1440
-            ),
-            vip_entrance_hours=_parse_int_range(
-                os.getenv("VIP_ENTRANCE_HOURS"), default=3, min_value=1, max_value=72
-            ),
-            vip_reaction_chance=_parse_float_range(
-                os.getenv("VIP_REACTION_CHANCE"), default=0.25, min_value=0.0, max_value=1.0
-            ),
-            vip_reaction_cooldown_minutes=_parse_int_range(
-                os.getenv("VIP_REACTION_COOLDOWN_MINUTES"), default=3, min_value=0, max_value=1440
-            ),
-            vip_captcha_daily_max=_parse_int_range(
-                os.getenv("VIP_CAPTCHA_DAILY_MAX"), default=2, min_value=0, max_value=20
-            ),
-            giphy_api_key=(os.getenv("GIPHY_API_KEY") or "").strip(),
-            klipy_api_key=(os.getenv("KLIPY_API_KEY") or "").strip(),
-            ai_gif_enabled=_parse_bool(os.getenv("AI_GIF_ENABLED"), default=True),
-            ai_gif_chance=_parse_float_range(
-                os.getenv("AI_GIF_CHANCE"), default=0.12, min_value=0.0, max_value=1.0
-            ),
-            ai_gif_cooldown_minutes=_parse_int_range(
-                os.getenv("AI_GIF_COOLDOWN_MINUTES"), default=10, min_value=0, max_value=1440
-            ),
-        )
-
-
-class TemplatePicker:
-    """Picks random templates while avoiding recently used items in each category."""
-
-    def __init__(self) -> None:
-        self._recent: dict[str, deque[int]] = {}
-
-    def pick(self, category: str, items: Sequence[str]) -> str:
-        if not items:
-            raise ValueError(f"Template pool {category!r} is empty")
-        if len(items) == 1:
-            return items[0]
-        history_len = max(1, len(items) // 2)
-        recent = self._recent.get(category)
-        if recent is None or recent.maxlen != history_len:
-            recent = deque(maxlen=history_len)
-            self._recent[category] = recent
-        candidates = [idx for idx in range(len(items)) if idx not in recent]
-        chosen = random.choice(candidates if candidates else list(range(len(items))))
-        recent.append(chosen)
-        return items[chosen]
-
-
-@dataclass
-class UserYapStats:
-    chars: int = 0
-    messages: int = 0
-    longest_message: int = 0
-    last_channel_id: Optional[int] = None
-    username: str = ""
-
-
-@dataclass
-class TimeoutPrizeToken:
-    user_id: int
-    used: bool = False
-    granted_for_date: str = ""
-    expires_at: str = ""
-
-    def is_expired(self, now: datetime) -> bool:
-        if not self.expires_at:
-            return False
-        try:
-            expiry = datetime.fromisoformat(self.expires_at)
-        except ValueError:
-            return False
-        return now.timestamp() >= expiry.timestamp()
-
-
-@dataclass
-class SixSevenShieldToken:
-    user_id: int
-    used: bool = False
-    granted_for_date: str = ""
-    expires_at: str = ""
-
-    def is_expired(self, now: datetime) -> bool:
-        if not self.expires_at:
-            return False
-        try:
-            expiry = datetime.fromisoformat(self.expires_at)
-        except ValueError:
-            return False
-        return now.timestamp() >= expiry.timestamp()
-
-
-def is_admin_or_owner(guild: discord.Guild, member: discord.Member) -> bool:
-    return member.id == guild.owner_id or member.guild_permissions.administrator
-
-
-def can_timeout_member(guild: discord.Guild, member: discord.Member) -> tuple[bool, str]:
+def _can_bot_moderate(guild: discord.Guild, target: discord.Member, permission: str) -> tuple[bool, str]:
     me = guild.me
     if me is None:
-        return False, "ბოტის Member ობიექტი ვერ მოიძებნა."
-    if not me.guild_permissions.moderate_members:
-        return False, "ბოტს არ აქვს Timeout Members (Moderate Members) უფლება."
-    if member.id == guild.owner_id:
-        return False, "სერვერის მფლობელზე (Owner) timeout შეუძლებელია."
-    if member.guild_permissions.administrator:
-        return False, "Administrator უფლების მქონე მომხმარებელზე timeout შეუძლებელია."
-    if me.top_role <= member.top_role:
+        return False, "ბოტის პროფილი სერვერზე ვერ მოიძებნა."
+    if target.bot:
+        return False, "ბოტზე ამ მოქმედების გამოყენება არ შეიძლება."
+    if target.id == guild.owner_id or target.guild_permissions.administrator:
+        return False, "Administrator-ზე ან სერვერის მფლობელზე ეს მოქმედება არ მოქმედებს."
+    if not getattr(me.guild_permissions, permission, False):
+        return False, f"ბოტს არ აქვს `{permission}` უფლება."
+    if me.top_role <= target.top_role:
         return False, "ბოტის როლი უნდა იყოს სამიზნის უმაღლეს როლზე მაღლა."
     return True, ""
 
 
-_MINUTES_TOKEN_RE = re.compile(r"^(-?\d+)(?:m|min|mins|წთ)?$", re.IGNORECASE)
-
-
-def parse_timeout_args(raw_args: str) -> tuple[int, str]:
-    """Parses optional minutes (default 10) and optional reason from command args."""
-    cleaned = raw_args.strip()
-    if not cleaned:
-        return MAX_PRIZE_TIMEOUT_MINUTES, ""
-    parts = cleaned.split(None, 1)
-    match = _MINUTES_TOKEN_RE.match(parts[0])
-    if match:
-        minutes = int(match.group(1))
-        reason = parts[1].strip() if len(parts) > 1 else ""
-        return minutes, reason
-    return MAX_PRIZE_TIMEOUT_MINUTES, cleaned
-
-
-def _strip_discord_noise(content: str) -> str:
-    text = MD_LINK_RE.sub(r"\1", content)
-    text = URL_RE.sub(" ", text)
-    text = TIMESTAMP_RE.sub(" ", text)
-    text = CUSTOM_EMOJI_RE.sub(" ", text)
-    text = MENTION_RE.sub(" ", text)
-    return text
-
-
-def count_text_chars(content: str) -> int:
-    text = MD_LINK_RE.sub(r"\1", content)
-    text = URL_RE.sub(" ", text)
-    text = TIMESTAMP_RE.sub(" ", text)
-    text = CUSTOM_EMOJI_RE.sub("x", text)
-    text = MENTION_RE.sub(" ", text)
-    text = EMOJI_MOD_RE.sub("", text)
-    text = ZWJ_SEQ_RE.sub("x", text)
-    text = FLAG_RE.sub("x", text)
-    text = WHITESPACE_RE.sub(" ", text).strip()
-    return len(text)
-
-
-def compute_message_chars(message: discord.Message) -> int:
-    return count_text_chars(message.content)
-
-
-def contains_six_seven(content: str) -> bool:
-    cleaned = _strip_discord_noise(content)
-    return SIX_SEVEN_RE.search(cleaned) is not None
-
-
-def next_daily_run(now: datetime, hour: int, minute: int) -> datetime:
-    tz = now.tzinfo
-    target_date = now.date()
-    candidate = datetime(target_date.year, target_date.month, target_date.day, hour, minute, tzinfo=tz)
-    if candidate <= now:
-        next_date = target_date + timedelta(days=1)
-        candidate = datetime(next_date.year, next_date.month, next_date.day, hour, minute, tzinfo=tz)
-    return candidate
-
-
-def current_round_date_label(now: datetime, announce_hour: int, announce_minute: int) -> str:
-    """Returns YYYY-MM-DD for the day ending at `now`."""
-    if announce_hour < 12:
-        shifted = now - timedelta(hours=announce_hour, minutes=announce_minute, seconds=1)
-        return shifted.strftime("%Y-%m-%d")
-    return now.strftime("%Y-%m-%d")
-
-
-def format_time_until(now: datetime, target: datetime) -> str:
-    total_minutes = max(0, int((target.timestamp() - now.timestamp()) // 60))
-    hours, minutes = divmod(total_minutes, 60)
-    if hours > 0:
-        return f"{hours} სთ {minutes} წთ"
-    return f"{minutes} წთ"
-
-
-class YapStatsStore:
-    """Persists daily yap stats, all-time wins, 6-7 counters, and non-overwriting daily JSON archives."""
-
-    def __init__(self, path: Path = STATS_FILE, history_dir: Path = HISTORY_DIR) -> None:
-        self.path = path
-        self.history_dir = history_dir
-        self.daily: dict[int, dict[int, UserYapStats]] = {}
-        self.wins: dict[int, dict[int, int]] = {}
-        self.last_channel: dict[int, int] = {}
-        self.six_seven_total: dict[int, dict[int, int]] = {}
-        self.six_seven_daily: dict[int, dict[int, int]] = {}
-        self.timeout_tokens: dict[int, TimeoutPrizeToken] = {}
-        self.six_seven_shields: dict[int, SixSevenShieldToken] = {}
-        self.ai_usage: AIUsageState = AIUsageState()
-        self.vip_incidents: dict[int, list[dict[str, str | int]]] = {}
-        self.vip_catchphrase_count: dict[int, int] = {}
-        self.load()
-
-    def load(self) -> None:
-        if not self.path.exists():
-            return
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            self.daily = {
-                int(gid): {
-                    int(uid): UserYapStats(
-                        chars=int(u.get("chars", 0)),
-                        messages=int(u.get("messages", 0)),
-                        longest_message=int(u.get("longest_message", 0)),
-                        last_channel_id=int(u["last_channel_id"]) if u.get("last_channel_id") is not None else None,
-                        username=str(u.get("username", "")),
-                    )
-                    for uid, u in users.items()
-                }
-                for gid, users in raw.get("daily", {}).items()
-            }
-            self.wins = {
-                int(gid): {int(uid): int(count) for uid, count in users.items()}
-                for gid, users in raw.get("wins", {}).items()
-            }
-            self.last_channel = {
-                int(gid): int(cid) for gid, cid in raw.get("last_channel", {}).items()
-            }
-            self.six_seven_total = {
-                int(gid): {int(uid): int(count) for uid, count in users.items()}
-                for gid, users in raw.get("six_seven_total", {}).items()
-            }
-            self.six_seven_daily = {
-                int(gid): {int(uid): int(count) for uid, count in users.items()}
-                for gid, users in raw.get("six_seven_daily", {}).items()
-            }
-            self.timeout_tokens = {
-                int(gid): TimeoutPrizeToken(
-                    user_id=int(t["user_id"]),
-                    used=bool(t.get("used", False)),
-                    granted_for_date=str(t.get("granted_for_date", "")),
-                    expires_at=str(t.get("expires_at", "")),
-                )
-                for gid, t in raw.get("timeout_tokens", {}).items()
-                if isinstance(t, dict) and "user_id" in t
-            }
-            self.six_seven_shields = {
-                int(gid): SixSevenShieldToken(
-                    user_id=int(s["user_id"]),
-                    used=bool(s.get("used", False)),
-                    granted_for_date=str(s.get("granted_for_date", "")),
-                    expires_at=str(s.get("expires_at", "")),
-                )
-                for gid, s in raw.get("six_seven_shields", {}).items()
-                if isinstance(s, dict) and "user_id" in s
-            }
-            raw_ai = raw.get("ai_usage")
-            if isinstance(raw_ai, dict):
-                self.ai_usage = AIUsageState(
-                    day=str(raw_ai.get("day", "")),
-                    day_tokens=int(raw_ai.get("day_tokens", 0)),
-                    day_requests=int(raw_ai.get("day_requests", 0)),
-                    month=str(raw_ai.get("month", "")),
-                    month_tokens=int(raw_ai.get("month_tokens", 0)),
-                    month_requests=int(raw_ai.get("month_requests", 0)),
-                    total_tokens=int(raw_ai.get("total_tokens", 0)),
-                    total_requests=int(raw_ai.get("total_requests", 0)),
-                    user_day_requests={
-                        str(k): int(v) for k, v in (raw_ai.get("user_day_requests") or {}).items()
-                    },
-                    user_day_tokens={
-                        str(k): int(v) for k, v in (raw_ai.get("user_day_tokens") or {}).items()
-                    },
-                )
-            else:
-                self.ai_usage = AIUsageState()
-            self.vip_incidents = {
-                int(gid): list(items)
-                for gid, items in raw.get("vip_incidents", {}).items()
-                if isinstance(items, list)
-            }
-            self.vip_catchphrase_count = {
-                int(gid): int(count) for gid, count in raw.get("vip_catchphrase_count", {}).items()
-            }
-        except Exception as exc:
-            logger.warning("yap_stats.json-ის წაკითხვა ვერ მოხერხდა (%s) — იწყება სუფთა სტატისტიკით.", exc)
-            self.daily = {}
-            self.wins = {}
-            self.last_channel = {}
-            self.six_seven_total = {}
-            self.six_seven_daily = {}
-            self.timeout_tokens = {}
-            self.six_seven_shields = {}
-            self.ai_usage = AIUsageState()
-            self.vip_incidents = {}
-            self.vip_catchphrase_count = {}
-
-    def save(self) -> None:
-        payload = {
-            "daily": {
-                str(gid): {str(uid): asdict(stats) for uid, stats in users.items()}
-                for gid, users in self.daily.items()
-            },
-            "wins": {
-                str(gid): {str(uid): count for uid, count in users.items()}
-                for gid, users in self.wins.items()
-            },
-            "last_channel": {str(gid): cid for gid, cid in self.last_channel.items()},
-            "six_seven_total": {
-                str(gid): {str(uid): count for uid, count in users.items()}
-                for gid, users in self.six_seven_total.items()
-            },
-            "six_seven_daily": {
-                str(gid): {str(uid): count for uid, count in users.items()}
-                for gid, users in self.six_seven_daily.items()
-            },
-            "timeout_tokens": {
-                str(gid): asdict(token) for gid, token in self.timeout_tokens.items()
-            },
-            "six_seven_shields": {
-                str(gid): asdict(shield) for gid, shield in self.six_seven_shields.items()
-            },
-            "ai_usage": asdict(self.ai_usage),
-            "vip_incidents": {str(gid): items for gid, items in self.vip_incidents.items()},
-            "vip_catchphrase_count": {str(gid): count for gid, count in self.vip_catchphrase_count.items()},
-        }
-        tmp_path = self.path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp_path, self.path)
-
-    def save_daily_archive(
+class FriendBotV2(commands.Bot):
+    def __init__(
         self,
-        date_label: str,
-        archived_at: str,
-        guilds_archive: dict[str, dict],
-    ) -> Optional[Path]:
-        """Saves a completed day's snapshot into stats_history/ without ever overwriting existing files."""
-        if not guilds_archive:
-            return None
-
-        self.history_dir.mkdir(parents=True, exist_ok=True)
-        target_path = self.history_dir / f"{date_label}.json"
-        suffix = 2
-        while target_path.exists():
-            target_path = self.history_dir / f"{date_label}_{suffix}.json"
-            suffix += 1
-
-        payload = {
-            "date": date_label,
-            "archived_at": archived_at,
-            "guilds": guilds_archive,
-        }
-        tmp_path = target_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp_path, target_path)
-        logger.info("💾 დღის სტატისტიკა დაარქივდა: %s", target_path)
-        return target_path
-
-    def record_message(
-        self,
-        guild_id: int,
-        user_id: int,
-        channel_id: int,
-        chars: int,
-        username: str = "",
+        store: Optional[V2Store] = None,
+        announce_hour: int = 23,
+        announce_minute: int = 59,
+        tz_name: str = "Asia/Tbilisi",
+        announce_channel_id: Optional[int] = None,
+        deepseek: Optional[DeepSeekClient] = None,
+        ai_daily_token_limit: int = 50_000,
+        ai_monthly_token_limit: int = 500_000,
+        ai_user_daily_request_limit: int = 12,
+        ai_user_daily_token_limit: int = 4_000,
+        ai_user_cooldown_seconds: int = 15,
+        scapegoat_user_id: Optional[int] = DEFAULT_SCAPEGOAT_USER_ID,
+        scapegoat_name: str = DEFAULT_SCAPEGOAT_NAME,
     ) -> None:
-        guild_stats = self.daily.setdefault(guild_id, {})
-        user_stats = guild_stats.setdefault(user_id, UserYapStats())
-        user_stats.chars += chars
-        user_stats.messages += 1
-        if chars > user_stats.longest_message:
-            user_stats.longest_message = chars
-        user_stats.last_channel_id = channel_id
-        if username:
-            user_stats.username = username
-        self.last_channel[guild_id] = channel_id
-        self.save()
-
-    def record_six_seven(self, guild_id: int, user_id: int, channel_id: int) -> tuple[int, int, int, int]:
-        """Records a 6-7 use and returns (user_daily, guild_daily, user_total, guild_total)."""
-        guild_total_map = self.six_seven_total.setdefault(guild_id, {})
-        guild_total_map[user_id] = guild_total_map.get(user_id, 0) + 1
-
-        guild_daily_map = self.six_seven_daily.setdefault(guild_id, {})
-        guild_daily_map[user_id] = guild_daily_map.get(user_id, 0) + 1
-
-        self.last_channel[guild_id] = channel_id
-        self.save()
-        return (
-            guild_daily_map[user_id],
-            sum(guild_daily_map.values()),
-            guild_total_map[user_id],
-            sum(guild_total_map.values()),
-        )
-
-    def pop_guild_daily(self, guild_id: int) -> tuple[dict[int, UserYapStats], dict[int, int]]:
-        yap_data = self.daily.pop(guild_id, {})
-        six_seven_data = self.six_seven_daily.pop(guild_id, {})
-        self.save()
-        return yap_data, six_seven_data
-
-    def pop_all_daily(self) -> tuple[dict[int, dict[int, UserYapStats]], dict[int, dict[int, int]]]:
-        yap_data = self.daily
-        six_seven_data = self.six_seven_daily
-        self.daily = {}
-        self.six_seven_daily = {}
-        self.save()
-        return yap_data, six_seven_data
-
-    def increment_win(self, guild_id: int, user_id: int) -> int:
-        guild_wins = self.wins.setdefault(guild_id, {})
-        guild_wins[user_id] = guild_wins.get(user_id, 0) + 1
-        self.save()
-        return guild_wins[user_id]
-
-    def grant_timeout_token(
-        self,
-        guild_id: int,
-        user_id: int,
-        date_label: str,
-        expires_at: datetime,
-    ) -> TimeoutPrizeToken:
-        token = TimeoutPrizeToken(
-            user_id=user_id,
-            used=False,
-            granted_for_date=date_label,
-            expires_at=expires_at.isoformat(timespec="seconds"),
-        )
-        self.timeout_tokens[guild_id] = token
-        self.save()
-        return token
-
-    def mark_timeout_token_used(self, guild_id: int) -> None:
-        token = self.timeout_tokens.get(guild_id)
-        if token is not None:
-            token.used = True
-            self.save()
-
-    def grant_six_seven_shield(
-        self,
-        guild_id: int,
-        user_id: int,
-        date_label: str,
-        expires_at: datetime,
-    ) -> SixSevenShieldToken:
-        shield = SixSevenShieldToken(
-            user_id=user_id,
-            used=False,
-            granted_for_date=date_label,
-            expires_at=expires_at.isoformat(timespec="seconds"),
-        )
-        self.six_seven_shields[guild_id] = shield
-        self.save()
-        return shield
-
-    def mark_six_seven_shield_used(self, guild_id: int) -> None:
-        shield = self.six_seven_shields.get(guild_id)
-        if shield is not None:
-            shield.used = True
-            self.save()
-
-    def can_use_ai(
-        self,
-        now: datetime,
-        daily_limit: int,
-        monthly_limit: int,
-        user_id: Optional[int] = None,
-        user_daily_req_limit: int = 0,
-        user_daily_token_limit: int = 0,
-    ) -> tuple[bool, str]:
-        changed = self.ai_usage.rollover(now)
-        ok, reason = self.ai_usage.check_budget(
-            now=now,
-            daily_limit=daily_limit,
-            monthly_limit=monthly_limit,
-            user_id=user_id,
-            user_daily_req_limit=user_daily_req_limit,
-            user_daily_token_limit=user_daily_token_limit,
-        )
-        if changed:
-            self.save()
-        return ok, reason
-
-    def record_ai_usage(self, now: datetime, tokens_used: int, user_id: Optional[int] = None) -> AIUsageState:
-        self.ai_usage.record(now, tokens_used, user_id=user_id)
-        self.save()
-        return self.ai_usage
-
-    def add_vip_incident(self, guild_id: int, summary: str, reported_by: str, date_str: str) -> dict[str, str | int]:
-        incidents = self.vip_incidents.setdefault(guild_id, [])
-        next_id = (int(incidents[-1]["id"]) + 1) if incidents else 1
-        entry: dict[str, str | int] = {
-            "id": next_id,
-            "date": date_str,
-            "summary": summary.strip()[:300],
-            "reported_by": reported_by,
-        }
-        incidents.append(entry)
-        self.save()
-        return entry
-
-    def increment_vip_catchphrase(self, guild_id: int) -> int:
-        self.vip_catchphrase_count[guild_id] = self.vip_catchphrase_count.get(guild_id, 0) + 1
-        self.save()
-        return self.vip_catchphrase_count[guild_id]
-
-
-@dataclass
-class ActiveCaptcha:
-    user_id: int
-    spec: CaptchaSpec
-    timeout_task: Optional[asyncio.Task[None]] = None
-
-
-class YapLeaderboardBot(commands.Bot):
-    def __init__(self, config: BotConfig) -> None:
-        intents = discord.Intents.none()
+        intents = discord.Intents.default()
+        intents.message_content = True
         intents.guilds = True
         intents.guild_messages = True
-        intents.message_content = True
 
-        super().__init__(
-            command_prefix="!",
-            intents=intents,
-            max_messages=None,  # Minimal RAM usage
-        )
-        self.config = config
-        self.tz = ZoneInfo(config.timezone)
-        self.store = YapStatsStore()
-        self.timeout_lock = asyncio.Lock()
-        self.ai_lock = asyncio.Lock()
-        self.picker = TemplatePicker()
-        self.deepseek = DeepSeekClient(
-            api_key=config.deepseek_api_key,
-            model=config.deepseek_model,
-            gif_model=config.deepseek_gif_model,
-            base_url=config.deepseek_base_url,
-            max_output_tokens=config.deepseek_max_output_tokens,
-        )
-        self.gif_client = GifSearchClient(
-            giphy_api_key=config.giphy_api_key,
-            klipy_api_key=config.klipy_api_key,
-        )
-        self._scheduler_task: Optional[asyncio.Task[None]] = None
-        self._spontaneous_task: Optional[asyncio.Task[None]] = None
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
 
-        # Runtime state for random replies, reactions, AI context, GIFs, and spontaneous messages
-        self.last_random_reply_at: dict[int, datetime] = {}
-        self.last_random_reaction_at: dict[int, datetime] = {}
-        self.last_ai_gif_at: dict[int, datetime] = {}
-        self.last_human_message_at: dict[int, datetime] = {}
-        self.dead_chat_revived: dict[int, bool] = {}
-        self.last_spontaneous_at: dict[int, datetime] = {}
-        self.known_active_users: dict[int, set[int]] = {}
-        self._daily_spontaneous_schedule: dict[int, tuple[str, list[datetime]]] = {}
-        self.channel_context: dict[int, deque[dict[str, str]]] = {}
-        self.last_ai_user_at: dict[int, datetime] = {}
+        self.store = store or V2Store()
+        self.announce_hour = announce_hour
+        self.announce_minute = announce_minute
+        self.tz_name = tz_name
+        try:
+            self.tz = ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            logger.warning("Timezone '%s' ვერ მოიძებნა — ვიყენებ UTC-ს.", tz_name)
+            self.tz = ZoneInfo("UTC")
 
-        # VIP target runtime state
-        self.active_captchas: dict[tuple[int, int], ActiveCaptcha] = {}
-        self.vip_last_message_at: dict[int, datetime] = {}
-        self.vip_last_reply_at: dict[int, datetime] = {}
-        self.vip_last_reaction_at: dict[int, datetime] = {}
-        self.vip_captcha_daily_count: dict[int, tuple[str, int]] = {}
+        self.announce_channel_id = announce_channel_id
+        self.deepseek = deepseek
+        self.ai_daily_token_limit = max(0, ai_daily_token_limit)
+        self.ai_monthly_token_limit = max(0, ai_monthly_token_limit)
+        self.ai_user_daily_request_limit = max(0, ai_user_daily_request_limit)
+        self.ai_user_daily_token_limit = max(0, ai_user_daily_token_limit)
+        self.ai_user_cooldown_seconds = max(0, ai_user_cooldown_seconds)
+        self.scapegoat_user_id = scapegoat_user_id if (scapegoat_user_id and scapegoat_user_id > 0) else None
+        self.scapegoat_name = scapegoat_name.strip() or DEFAULT_SCAPEGOAT_NAME
+
+        self._ai_user_last_call: dict[int, datetime] = {}
+        self._sue_user_last_call: dict[int, datetime] = {}
+        self._blame_user_last_call: dict[int, datetime] = {}
+        self._asm_user_last_call: dict[int, datetime] = {}
+        self._active_trials: set[int] = set()
+        self._recap_task: Optional[asyncio.Task] = None
+
+        self._register_commands()
+
+    def now(self) -> datetime:
+        return datetime.now(self.tz)
 
     async def setup_hook(self) -> None:
-        self._scheduler_task = asyncio.create_task(self._daily_announce_worker())
-        if self.config.random_features_enabled:
-            self._spontaneous_task = asyncio.create_task(self._spontaneous_worker())
+        if self._recap_task is None or self._recap_task.done():
+            self._recap_task = asyncio.create_task(self._daily_recap_worker())
 
     async def close(self) -> None:
-        for task in (self._scheduler_task, self._spontaneous_task):
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-        for active in list(self.active_captchas.values()):
-            if active.timeout_task is not None and not active.timeout_task.done():
-                active.timeout_task.cancel()
-        self.active_captchas.clear()
-        await self.deepseek.close()
-        await self.gif_client.close()
-        self.store.save()
+        if self._recap_task is not None and not self._recap_task.done():
+            self._recap_task.cancel()
+        if self.deepseek is not None:
+            await self.deepseek.close()
         await super().close()
 
     async def on_ready(self) -> None:
-        now = datetime.now(self.tz)
-        for guild in self.guilds:
-            self.last_human_message_at.setdefault(guild.id, now)
-        logger.info("ბოტი გაშვებულია როგორც: %s (ID: %s)", self.user, self.user.id if self.user else "?")
+        assert self.user is not None
+        logger.info("ბოტი v2.0 გაშვებულია როგორც: %s (ID: %s)", self.user, self.user.id)
         logger.info(
-            "🏆 Top Yapper ყოველდღე გამოცხადდება %02d:%02d-ზე (%s).",
-            self.config.announce_hour,
-            self.config.announce_minute,
-            self.config.timezone,
+            "🌙 დღის შეჯამება: ყოველდღე %02d:%02d (%s) | ჩატის სპამი: გამორთულია ✅",
+            self.announce_hour,
+            self.announce_minute,
+            self.tz_name,
         )
-        if self.deepseek.is_configured:
+        if self.deepseek and self.deepseek.is_configured:
             logger.info(
-                "🤖 DeepSeek ჩართულია (%s | ლიმიტები: %d/პასუხი, %s/დღე, %s/თვე).",
-                self.config.deepseek_model,
-                self.config.deepseek_max_output_tokens,
-                f"{self.config.deepseek_daily_token_limit:,}",
-                f"{self.config.deepseek_monthly_token_limit:,}",
+                "🤖 DeepSeek ჩართულია (%s | დღე: %s, თვე: %s, წევრი/დღე: %s მოთხ. / %s ტოკ.)",
+                self.deepseek.model,
+                f"{self.ai_daily_token_limit:,}",
+                f"{self.ai_monthly_token_limit:,}",
+                self.ai_user_daily_request_limit,
+                f"{self.ai_user_daily_token_limit:,}",
             )
-        else:
-            logger.info("ℹ️ DEEPSEEK_API_KEY ცარიელია — AI პასუხები გამორთულია, მუშაობს მხოლოდ შაბლონები.")
-        if self.config.ai_gif_enabled and self.deepseek.is_configured and self.gif_client.is_configured:
-            logger.info("🎬 AI თემატური GIF-ები ჩართულია (%s).", self.gif_client.provider_name)
-        elif self.config.ai_gif_enabled:
-            logger.info("ℹ️ AI GIF-ებისთვის საჭიროა DEEPSEEK_API_KEY + GIPHY_API_KEY (ან KLIPY_API_KEY).")
+        await self.change_presence(
+            activity=discord.Game(name="v2.0 • !help | 🎰 ⚖️ 📜")
+        )
 
     async def on_message(self, message: discord.Message) -> None:
-        if (
-            message.author.bot
-            or message.webhook_id is not None
-            or message.guild is None
-            or (self.user is not None and message.author.id == self.user.id)
-        ):
+        if message.author.bot or message.webhook_id is not None or message.guild is None:
             return
 
-        # Process commands without counting them as yapping
         ctx = await self.get_context(message)
         if ctx.valid:
+            self.store.last_channel[message.guild.id] = message.channel.id
             await self.invoke(ctx)
             return
 
-        if message.author.id in self.config.ignore_user_ids:
-            return
+        # Completely silent in regular chat: only track message count for the 23:59 recap.
+        self.store.record_human_message(message.guild.id, message.author.id, message.channel.id)
 
-        now = datetime.now(self.tz)
-        guild_id = message.guild.id
-        self.last_human_message_at[guild_id] = now
-        self.dead_chat_revived[guild_id] = False
-        self.store.last_channel[guild_id] = message.channel.id
-        self.known_active_users.setdefault(guild_id, set()).add(message.author.id)
-
-        author_is_admin = isinstance(message.author, discord.Member) and is_admin_or_owner(
-            message.guild, message.author
-        )
-
-        msg_chars = compute_message_chars(message)
-        if not author_is_admin and msg_chars > 0:
-            self.store.record_message(
-                guild_id=guild_id,
-                user_id=message.author.id,
-                channel_id=message.channel.id,
-                chars=msg_chars,
-                username=message.author.display_name,
-            )
-
-        triggered_six_seven = False
-        if contains_six_seven(message.content):
-            triggered_six_seven = True
-            user_daily, guild_daily, user_total, _ = self.store.record_six_seven(
-                guild_id=guild_id,
-                user_id=message.author.id,
-                channel_id=message.channel.id,
-            )
-            is_hater = message.author.id in self.config.six_seven_hater_ids
-            if is_hater:
-                reply_text = self.picker.pick("six_seven_hater", SIX_SEVEN_HATER_REPLIES).format(
-                    mention=message.author.mention,
-                    user_daily=user_daily,
-                    guild_daily=guild_daily,
-                    user_total=user_total,
-                )
-                for emoji in SIX_SEVEN_HATER_REACTIONS:
-                    try:
-                        await message.add_reaction(emoji)
-                    except discord.HTTPException:
-                        break
-            else:
-                reply_text = self.picker.pick("six_seven", SIX_SEVEN_REPLIES).format(
-                    user_daily=user_daily,
-                    guild_daily=guild_daily,
-                    user_total=user_total,
-                )
-            try:
-                await message.reply(reply_text, mention_author=is_hater)
-            except discord.HTTPException as exc:
-                logger.warning("6-7 პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
-
-        # 0-token safety guard: never send self-harm/suicide content to AI or roast/GIF it
-        if contains_self_harm_signal(message.content):
-            if self._is_direct_bot_interaction(message):
-                try:
-                    await message.reply(SELF_HARM_SUPPORT_MESSAGE, mention_author=False)
-                except discord.HTTPException:
-                    pass
-            return
-
-        is_vip = self.is_vip_target(message.author.id)
-        prev_vip_seen = self.vip_last_message_at.get(guild_id) if is_vip else None
-        if is_vip:
-            self.vip_last_message_at[guild_id] = now
-
-        handled_special = False
-
-        # VIP active CAPTCHA answer check (highest priority after 6-7)
-        if not triggered_six_seven and is_vip:
-            handled_special = await self.resolve_vip_captcha_if_active(message)
-
-        # VIP signature catchphrase ("ვის არ მოსვლია")
-        if not triggered_six_seven and not handled_special and is_vip and VIS_AR_MOSVLIA_RE.search(message.content):
-            handled_special = await self.handle_vip_catchphrase(message, now=now)
-
-        # Direct @bot mention or reply-to-bot AI chat
-        if not triggered_six_seven and not handled_special and self._is_direct_bot_interaction(message):
-            prompt_text = self._strip_bot_mention(message.content)
-            handled_special = await self.handle_direct_ai_reply(message, prompt_text, now=now)
-
-        # VIP specialized mechanics (Entrance Alert, Tech Triggers, CAPTCHA, AI Detector, Crash Logs, Anti-Purist AI)
-        if not triggered_six_seven and not handled_special and is_vip and self.config.random_features_enabled:
-            handled_special = await self.maybe_handle_vip_message(
-                message=message,
-                msg_chars=msg_chars,
-                prev_vip_seen=prev_vip_seen,
-                now=now,
-            )
-
-        if self.config.random_features_enabled and not handled_special and not is_vip:
-            replied_random = await self.maybe_handle_random_reply_and_reaction(
-                message=message,
-                msg_chars=msg_chars,
-                triggered_six_seven=triggered_six_seven,
-                now=now,
-            )
-            if replied_random is not None:
-                handled_special = True
-
-        # Guaranteed AI-only thematic GIF reaction (only if no text reply was already sent)
-        if not triggered_six_seven and not handled_special and self.config.ai_gif_enabled:
-            await self.maybe_send_ai_gif(
-                message=message,
-                msg_chars=msg_chars,
-                is_vip=is_vip,
-                now=now,
-            )
-
-        self._append_channel_context(
-            channel_id=message.channel.id,
-            role="user",
-            content=self._format_message_for_ai(message),
-        )
-
-    def is_vip_target(self, user_id: int) -> bool:
-        return self.config.vip_target_user_id is not None and user_id == self.config.vip_target_user_id
-
-    def vip_watermark(self, user_id: int) -> str:
-        if not self.is_vip_target(user_id):
-            return ""
-        return "\n\n" + self.picker.pick("vip_watermark", VIP_COMMAND_WATERMARKS)
-
-    async def launch_vip_captcha(
-        self,
-        channel: discord.abc.Messageable,
-        guild_id: int,
-        channel_id: int,
-        target_user_id: int,
-        now: Optional[datetime] = None,
-        spec: Optional[CaptchaSpec] = None,
-        reply_to: Optional[discord.Message] = None,
-        timeout_seconds: float = 120.0,
-    ) -> CaptchaSpec:
-        now = now or datetime.now(self.tz)
-        key = (guild_id, channel_id)
-        old = self.active_captchas.pop(key, None)
-        if old is not None and old.timeout_task is not None and not old.timeout_task.done():
-            old.timeout_task.cancel()
-
-        if spec is None:
-            idx_str = self.picker.pick("vip_captcha", [str(i) for i in range(len(CAPTCHA_SPECS))])
-            spec = CAPTCHA_SPECS[int(idx_str)]
-
-        prompt = (
-            f"🤖 **[LMArena Human Verification]**\n"
-            f"<@{target_user_id}>, დაფიქსირდა ბოტის მსგავსი აქტივობა! დაადასტურე რომ ადამიანი ხარ (გაქვს 2 წუთი):\n"
-            f"👉 {spec.question}"
-        )
-        allowed = discord.AllowedMentions(users=[discord.Object(id=target_user_id)])
-        try:
-            if reply_to is not None:
-                await reply_to.reply(prompt, mention_author=True, allowed_mentions=allowed)
-            else:
-                await channel.send(prompt, allowed_mentions=allowed)
-        except discord.HTTPException as exc:
-            logger.warning("VIP CAPTCHA-ს გაგზავნა ვერ მოხერხდა: %s", exc)
-            return spec
-
-        async def _expire_captcha() -> None:
-            try:
-                await asyncio.sleep(timeout_seconds)
-            except asyncio.CancelledError:
-                return
-            current = self.active_captchas.get(key)
-            if current is None or current.spec is not spec:
-                return
-            self.active_captchas.pop(key, None)
-            try:
-                await channel.send(
-                    f"⏰ **CAPTCHA ვადა ამოიწურა!** <@{target_user_id}> ვერ დაამტკიცა ადამიანობა — "
-                    f"სტატუსი: **Confirmed LMArena Bot** 🤖 *(ვის არ მოსვლია)*",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException:
-                pass
-
-        task: Optional[asyncio.Task[None]] = None
-        if timeout_seconds > 0:
-            task = asyncio.create_task(_expire_captcha())
-        self.active_captchas[key] = ActiveCaptcha(user_id=target_user_id, spec=spec, timeout_task=task)
-        return spec
-
-    async def resolve_vip_captcha_if_active(self, message: discord.Message) -> bool:
-        assert message.guild is not None
-        key = (message.guild.id, message.channel.id)
-        active = self.active_captchas.get(key)
-        if active is None or active.user_id != message.author.id:
-            return False
-
-        self.active_captchas.pop(key, None)
-        if active.timeout_task is not None and not active.timeout_task.done():
-            active.timeout_task.cancel()
-
-        passed = check_captcha_answer(active.spec, message.content)
-        reply_text = active.spec.success_reply if passed else active.spec.fail_reply
-        try:
-            await message.reply(reply_text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException as exc:
-            logger.warning("CAPTCHA პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
-        return True
-
-    async def handle_vip_catchphrase(self, message: discord.Message, now: datetime) -> bool:
-        assert message.guild is not None
-        guild_id = message.guild.id
-        count = self.store.increment_vip_catchphrase(guild_id)
-        date_str = now.strftime("%Y-%m-%d")
-        incident = self.store.add_vip_incident(
-            guild_id=guild_id,
-            summary=f"თვითონ თქვა „ვის არ მოსვლია“ (მესიჯი: {message.content[:120]})",
-            reported_by=message.author.display_name,
-            date_str=date_str,
-        )
-        reply_text = self.picker.pick("vip_catchphrase", VIS_AR_MOSVLIA_REPLIES).format(count=count)
-        report = format_incident_report(
-            incident_id=int(incident["id"]),
-            summary=str(incident["summary"]),
-            reported_by=str(incident["reported_by"]),
-            date_str=date_str,
-        )
-        try:
-            await message.reply(f"{reply_text}\n\n{report}", mention_author=False)
-        except discord.HTTPException as exc:
-            logger.warning("VIP catchphrase პასუხი ვერ გაიგზავნა: %s", exc)
-        return True
-
-    def _can_trigger_daily_captcha(self, guild_id: int, now: datetime) -> bool:
-        if self.config.vip_captcha_daily_max <= 0:
-            return False
-        today = now.strftime("%Y-%m-%d")
-        rec = self.vip_captcha_daily_count.get(guild_id)
-        if rec is None or rec[0] != today:
-            return True
-        return rec[1] < self.config.vip_captcha_daily_max
-
-    def _record_daily_captcha(self, guild_id: int, now: datetime) -> None:
-        today = now.strftime("%Y-%m-%d")
-        rec = self.vip_captcha_daily_count.get(guild_id)
-        count = 1 if (rec is None or rec[0] != today) else rec[1] + 1
-        self.vip_captcha_daily_count[guild_id] = (today, count)
-
-    async def maybe_handle_vip_message(
-        self,
-        message: discord.Message,
-        msg_chars: int,
-        prev_vip_seen: Optional[datetime],
-        now: datetime,
-    ) -> bool:
-        assert message.guild is not None
-        guild_id = message.guild.id
-
-        # 1. Silent VIP emoji reaction (higher chance, shorter cooldown)
-        if msg_chars > 0:
-            last_react = self.vip_last_reaction_at.get(guild_id)
-            react_cd = timedelta(minutes=self.config.vip_reaction_cooldown_minutes)
-            if (last_react is None or (now - last_react) >= react_cd) and (
-                random.random() < self.config.vip_reaction_chance
-            ):
-                emoji = self.picker.pick("vip_reaction", VIP_REACTION_EMOJIS)
-                try:
-                    await message.add_reaction(emoji)
-                    self.vip_last_reaction_at[guild_id] = now
-                except discord.HTTPException:
-                    pass
-
-        # 2. Entrance alert after 3+ hours of silence
-        if prev_vip_seen is not None and (now - prev_vip_seen) >= timedelta(hours=self.config.vip_entrance_hours):
-            entrance = self.picker.pick("vip_entrance", VIP_ENTRANCE_ALERTS).format(mention=message.author.mention)
-            self.vip_last_reply_at[guild_id] = now
-            try:
-                await message.reply(entrance, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                pass
-            return True
-
-        # 3. VIP reply cooldown check
-        last_reply = self.vip_last_reply_at.get(guild_id)
-        reply_cd = timedelta(minutes=self.config.vip_reply_cooldown_minutes)
-        if last_reply is not None and (now - last_reply) < reply_cd:
-            return False
-
-        cleaned = _strip_discord_noise(message.content).strip()
-        if not cleaned:
-            return False
-
-        # 3a. Personal Tech-Stack triggers (Go / Zig / CSS / JS / React / .NET / Python / AI / Square)
-        for idx, (pattern, replies) in enumerate(VIP_TECH_TRIGGERS):
-            if pattern.search(cleaned):
-                if random.random() < 0.75:
-                    self.vip_last_reply_at[guild_id] = now
-                    text = self.picker.pick(f"vip_tech_{idx}", replies)
-                    try:
-                        await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
-                    except discord.HTTPException:
-                        pass
-                    return True
-                break
-
-        # 3b. Interactive LMArena Human CAPTCHA (up to 2/day)
-        if self._can_trigger_daily_captcha(guild_id, now) and random.random() < 0.15:
-            self.vip_last_reply_at[guild_id] = now
-            self._record_daily_captcha(guild_id, now)
-            await self.launch_vip_captcha(
-                channel=message.channel,
-                guild_id=guild_id,
-                channel_id=message.channel.id,
-                target_user_id=message.author.id,
-                now=now,
-                reply_to=message,
-            )
-            return True
-
-        # 3c. Fake AI Detector on longer/articulate messages (60+ chars)
-        if msg_chars >= 60 and random.random() < 0.25:
-            pct = round(random.uniform(89.3, 99.8), 1)
-            human_pct = round(100.0 - pct, 1)
-            text = self.picker.pick("vip_ai_detector", VIP_AI_DETECTOR_TEMPLATES).format(
-                pct=pct,
-                human_pct=human_pct,
-            )
-            self.vip_last_reply_at[guild_id] = now
-            try:
-                await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                pass
-            return True
-
-        # 3d. Crash Log / Compiler Error OR Anti-Purist DeepSeek roast
-        roll = random.random()
-        if roll < 0.25:
-            text = self.picker.pick("vip_crash_log", VIP_CRASH_LOGS)
-            self.vip_last_reply_at[guild_id] = now
-            try:
-                await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                pass
-            return True
-
-        if msg_chars >= 20 and len(cleaned.split()) >= 3 and self.deepseek.is_configured and roll < 0.55:
-            ai_text, _ = await self.generate_ai_reply(
-                channel_id=message.channel.id,
-                prompt_text=self._format_message_for_ai(message),
-                mode="roast",
-                now=now,
-                max_tokens_override=100,
-                system_prompt_override=VIP_ANTI_PURIST_SYSTEM_PROMPT,
-            )
-            if ai_text is not None:
-                self.vip_last_reply_at[guild_id] = now
-                try:
-                    await message.reply(ai_text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
-                except discord.HTTPException:
-                    pass
-                return True
-
-        return False
-
-    def _format_message_for_ai(self, message: discord.Message, override_text: Optional[str] = None) -> str:
-        body = (override_text if override_text is not None else message.content).strip()[:280]
-        author = message.author.display_name
-        ref = message.reference
-        if ref is not None and isinstance(ref.resolved, discord.Message):
-            ref_author = ref.resolved.author.display_name
-            ref_body = ref.resolved.content.strip().replace("\n", " ")[:90]
-            if ref_body:
-                return f'{author} (replying to {ref_author}: "{ref_body}"): {body}'
-        return f"{author}: {body}"
-
-    def _append_channel_context(self, channel_id: int, role: str, content: str) -> None:
-        max_ctx = self.config.deepseek_context_messages
-        if max_ctx <= 0 or not content.strip():
-            return
-        buf = self.channel_context.get(channel_id)
-        if buf is None or buf.maxlen != max_ctx:
-            buf = deque(maxlen=max_ctx)
-            self.channel_context[channel_id] = buf
-        buf.append({"role": role, "content": content.strip()[:300]})
-
-    def _is_direct_bot_interaction(self, message: discord.Message) -> bool:
-        if self.user is None:
-            return False
-        if not message.mention_everyone and any(u.id == self.user.id for u in message.mentions):
-            return True
-        if message.reference is not None and isinstance(message.reference.resolved, discord.Message):
-            if message.reference.resolved.author.id == self.user.id:
-                return True
-        return False
-
-    def _strip_bot_mention(self, content: str) -> str:
-        if self.user is None:
-            return content.strip()
-        return re.sub(rf"<@!?{self.user.id}>", "", content).strip()
-
-    async def generate_ai_reply(
-        self,
-        channel_id: int,
-        prompt_text: str,
-        mode: str = "chat",
-        now: Optional[datetime] = None,
-        max_tokens_override: Optional[int] = None,
-        system_prompt_override: Optional[str] = None,
-        user_id: Optional[int] = None,
-    ) -> tuple[Optional[str], Optional[str]]:
-        """Generates a DeepSeek reply while enforcing strict server and per-user token limits.
-
-        Returns (reply_text, limit_or_error_reason).
-        """
-        if not self.deepseek.is_configured:
-            return None, "DEEPSEEK_API_KEY არ არის მითითებული."
-
-        now = now or datetime.now(self.tz)
-        async with self.ai_lock:
-            ok, reason = self.store.can_use_ai(
-                now=now,
-                daily_limit=self.config.deepseek_daily_token_limit,
-                monthly_limit=self.config.deepseek_monthly_token_limit,
-                user_id=user_id,
-                user_daily_req_limit=self.config.deepseek_user_daily_request_limit,
-                user_daily_token_limit=self.config.deepseek_user_daily_token_limit,
-            )
-            if not ok:
-                return None, reason
-
-            context_snapshot = list(self.channel_context.get(channel_id, ()))
-            result = await self.deepseek.generate_reply(
-                prompt_text=prompt_text,
-                context_messages=context_snapshot,
-                mode=mode,
-                max_tokens_override=max_tokens_override,
-                system_prompt_override=system_prompt_override,
-            )
-            if result is None:
-                return None, "DeepSeek API დროებით მიუწვდომელია."
-
-            self.store.record_ai_usage(now=now, tokens_used=result.total_tokens, user_id=user_id)
-            if not result.text:
-                return None, "SKIP"
-            self._append_channel_context(channel_id=channel_id, role="assistant", content=result.text)
-            return result.text, None
-
-    async def generate_thematic_gif(
-        self,
-        channel_id: int,
-        prompt_text: str,
-        now: Optional[datetime] = None,
-        allow_none: bool = True,
-        is_vip: bool = False,
-        user_id: Optional[int] = None,
-    ) -> tuple[Optional[str], Optional[str], Optional[str]]:
-        """Generates a strictly AI-chosen thematic GIF URL.
-
-        Returns (gif_url, ai_query, error_reason). Never falls back to random non-AI GIFs.
-        """
-        if not self.deepseek.is_configured:
-            return None, None, "DEEPSEEK_API_KEY არ არის მითითებული."
-        if not self.gif_client.is_configured:
-            return None, None, "GIPHY_API_KEY (ან KLIPY_API_KEY) არ არის მითითებული .env-ში."
-
-        now = now or datetime.now(self.tz)
-        persona_hint = (
-            "The user is a Go/Zig backend purist who hates CSS, JS, Python, React, and AI, "
-            "got CAPTCHA-locked on LMArena, and sometimes forgets basic geometry."
-            if is_vip
-            else ""
-        )
-
-        async with self.ai_lock:
-            ok, reason = self.store.can_use_ai(
-                now=now,
-                daily_limit=self.config.deepseek_daily_token_limit,
-                monthly_limit=self.config.deepseek_monthly_token_limit,
-                user_id=user_id,
-                user_daily_req_limit=self.config.deepseek_user_daily_request_limit,
-                user_daily_token_limit=self.config.deepseek_user_daily_token_limit,
-            )
-            if not ok:
-                return None, None, reason
-
-            context_snapshot = list(self.channel_context.get(channel_id, ()))
-            result = await self.deepseek.generate_gif_query(
-                prompt_text=prompt_text,
-                context_messages=context_snapshot,
-                allow_none=allow_none,
-                persona_hint=persona_hint,
-            )
-            if result is None:
-                return None, None, "DeepSeek API დროებით მიუწვდომელია."
-
-            self.store.record_ai_usage(now=now, tokens_used=result.total_tokens, user_id=user_id)
-
-        query = result.text.strip()
-        if not query:
-            return None, None, None
-
-        gif_url = await self.gif_client.search_gif(query)
-        if not gif_url:
-            return None, query, f"GIF ვერ მოიძებნა ფრაზაზე `{query}`."
-        return gif_url, query, None
-
-    async def maybe_send_ai_gif(
-        self,
-        message: discord.Message,
-        msg_chars: int,
-        is_vip: bool = False,
-        now: Optional[datetime] = None,
-    ) -> Optional[str]:
-        assert message.guild is not None
-        if not (self.config.ai_gif_enabled and self.deepseek.is_configured and self.gif_client.is_configured):
-            return None
-        if msg_chars < 12:
-            return None
-
-        now = now or datetime.now(self.tz)
-        guild_id = message.guild.id
-        cooldown_mins = (
-            max(1, self.config.ai_gif_cooldown_minutes // 2)
-            if is_vip and self.config.ai_gif_cooldown_minutes > 0
-            else self.config.ai_gif_cooldown_minutes
-        )
-        last_gif = self.last_ai_gif_at.get(guild_id)
-        if last_gif is not None and (now - last_gif) < timedelta(minutes=cooldown_mins):
-            return None
-
-        chance = max(self.config.ai_gif_chance, 0.20) if is_vip else self.config.ai_gif_chance
-        if random.random() >= chance:
-            return None
-
-        gif_url, query, _ = await self.generate_thematic_gif(
-            channel_id=message.channel.id,
-            prompt_text=self._format_message_for_ai(message),
-            now=now,
-            allow_none=True,
-            is_vip=is_vip,
-        )
-        if not gif_url:
-            return None
-
-        self.last_ai_gif_at[guild_id] = now
-        logger.info("🎬 [%s] AI GIF გაიგზავნა (query=%r)", message.guild.name, query)
-        try:
-            await message.reply(gif_url, mention_author=False)
-        except discord.HTTPException as exc:
-            logger.warning("AI GIF-ის გაგზავნა ვერ მოხერხდა: %s", exc)
-            return None
-        return gif_url
-
-    async def handle_direct_ai_reply(
-        self,
-        message: discord.Message,
-        prompt_text: str,
-        now: Optional[datetime] = None,
-    ) -> bool:
-        now = now or datetime.now(self.tz)
-        if contains_self_harm_signal(prompt_text) or contains_self_harm_signal(message.content):
-            try:
-                await message.reply(SELF_HARM_SUPPORT_MESSAGE, mention_author=False)
-            except discord.HTTPException:
-                pass
-            return True
-
-        if not self.deepseek.is_configured:
-            fallback = self.picker.pick("keyword_bot_fallback", KEYWORD_TRIGGERS[0][1])
-            try:
-                await message.reply(fallback, mention_author=False)
-            except discord.HTTPException:
-                pass
-            return True
-
-        last_user = self.last_ai_user_at.get(message.author.id)
-        user_cd = timedelta(seconds=self.config.deepseek_user_cooldown_seconds)
-        if last_user is not None and (now - last_user) < user_cd:
-            return True
-
-        self.last_ai_user_at[message.author.id] = now
-        final_prompt = (
-            self._format_message_for_ai(message, override_text=prompt_text)
-            if prompt_text
-            else f"{message.author.display_name}-მ უბრალოდ დაგთაგა და არაფერი მოგწერა."
-        )
-
-        sys_prompt = VIP_ANTI_PURIST_SYSTEM_PROMPT if self.is_vip_target(message.author.id) else None
-        watermark = self.vip_watermark(message.author.id)
-
-        reply_text: Optional[str] = None
-        err_reason: Optional[str] = None
-        try:
-            async with message.channel.typing():
-                reply_text, err_reason = await self.generate_ai_reply(
-                    channel_id=message.channel.id,
-                    prompt_text=final_prompt,
-                    mode="chat",
-                    now=now,
-                    system_prompt_override=sys_prompt,
-                    user_id=message.author.id,
-                )
-        except (TypeError, AttributeError, discord.HTTPException):
-            reply_text, err_reason = await self.generate_ai_reply(
-                channel_id=message.channel.id,
-                prompt_text=final_prompt,
-                mode="chat",
-                now=now,
-                system_prompt_override=sys_prompt,
-                user_id=message.author.id,
-            )
-
-        if reply_text is not None:
-            try:
-                await message.reply(
-                    reply_text + watermark,
-                    mention_author=False,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException as exc:
-                logger.warning("DeepSeek პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
-            return True
-
-        if err_reason and "ლიმიტი ამოიწურა" in err_reason:
-            try:
-                await message.reply(f"🔋 {err_reason}", mention_author=False)
-            except discord.HTTPException:
-                pass
-        else:
-            fallback = self.picker.pick("keyword_bot_fallback", KEYWORD_TRIGGERS[0][1])
-            try:
-                await message.reply(fallback, mention_author=False)
-            except discord.HTTPException:
-                pass
-        return True
-
-    def _select_random_reply(self, content: str, msg_chars: int, now: datetime) -> Optional[str]:
-        cleaned = _strip_discord_noise(content).strip()
-        if not cleaned:
-            return None
-
-        # 1. Keyword triggers
-        for idx, (pattern, replies) in enumerate(KEYWORD_TRIGGERS):
-            if pattern.search(cleaned):
-                if random.random() < self.config.random_keyword_chance:
-                    return self.picker.pick(f"keyword_{idx}", replies)
-                break
-
-        # 2. Long essay roast
-        if msg_chars >= self.config.random_essay_min_chars:
-            if random.random() < self.config.random_essay_chance:
-                return self.picker.pick("essay", ESSAY_ROAST_REPLIES)
-
-        # 3. Late-night roast (03:00 - 05:59 local time)
-        if 3 <= now.hour < 6:
-            if random.random() < self.config.random_late_night_chance:
-                return self.picker.pick("late_night", LATE_NIGHT_REPLIES)
-
-        # 4. General absurdist / fact-check / roast reply (skip 1-2 word names/greetings!)
-        word_count = len(cleaned.split())
-        if msg_chars >= 20 and word_count >= 3 and random.random() < self.config.random_reply_chance:
-            return self.picker.pick("general_roast", GENERAL_ROAST_REPLIES)
-
-        return None
-
-    async def maybe_handle_random_reply_and_reaction(
-        self,
-        message: discord.Message,
-        msg_chars: int,
-        triggered_six_seven: bool,
-        now: Optional[datetime] = None,
-    ) -> Optional[str]:
-        assert message.guild is not None
-        now = now or datetime.now(self.tz)
-        guild_id = message.guild.id
-
-        # Silent random emoji reaction (independent of text reply cooldown)
-        if not triggered_six_seven and msg_chars > 0:
-            last_react = self.last_random_reaction_at.get(guild_id)
-            react_cd = timedelta(minutes=self.config.random_reaction_cooldown_minutes)
-            if (last_react is None or (now - last_react) >= react_cd) and (
-                random.random() < self.config.random_reaction_chance
-            ):
-                emoji = self.picker.pick("reaction", RANDOM_REACTION_EMOJIS)
-                try:
-                    await message.add_reaction(emoji)
-                    self.last_random_reaction_at[guild_id] = now
-                except discord.HTTPException:
-                    pass
-
-        # Skip text reply if 6-7 already replied to avoid double-replying
-        if triggered_six_seven:
-            return None
-
-        last_reply = self.last_random_reply_at.get(guild_id)
-        reply_cd = timedelta(minutes=self.config.random_reply_cooldown_minutes)
-        if last_reply is not None and (now - last_reply) < reply_cd:
-            return None
-
-        reply_text = self._select_random_reply(message.content, msg_chars, now)
-        if reply_text is None:
-            return None
-
-        # Blend AI-generated contextual roasts with static templates (only on 3+ word messages)
-        cleaned_words = len(_strip_discord_noise(message.content).strip().split())
-        if (
-            self.deepseek.is_configured
-            and cleaned_words >= 3
-            and msg_chars >= 20
-            and random.random() < self.config.deepseek_random_reply_ratio
-        ):
-            ai_text, ai_err = await self.generate_ai_reply(
-                channel_id=message.channel.id,
-                prompt_text=self._format_message_for_ai(message),
-                mode="roast",
-                now=now,
-                max_tokens_override=90,
-            )
-            if ai_err == "SKIP":
-                return None
-            if ai_text is not None:
-                reply_text = ai_text
-
-        self.last_random_reply_at[guild_id] = now
-        try:
-            await message.reply(
-                reply_text,
-                mention_author=False,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException as exc:
-            logger.warning("Random პასუხის გაგზავნა ვერ მოხერხდა: %s", exc)
-            return None
-        return reply_text
-
-    def _pick_random_active_user_id(self, guild_id: int) -> Optional[int]:
-        pool: set[int] = set(self.known_active_users.get(guild_id, set()))
-        pool.update(self.store.daily.get(guild_id, {}).keys())
-        pool.update(self.store.six_seven_total.get(guild_id, {}).keys())
-        pool.update(self.store.wins.get(guild_id, {}).keys())
-        pool.difference_update(self.config.ignore_user_ids)
-        if self.user is not None:
-            pool.discard(self.user.id)
-        if not pool:
-            return None
-        return random.choice(sorted(pool))
-
-    def _resolve_guild_channel(self, guild: discord.Guild) -> Optional[discord.TextChannel | discord.Thread]:
-        for cid in (self.config.announce_channel_id, self.store.last_channel.get(guild.id)):
-            if cid is None:
-                continue
-            ch = guild.get_channel_or_thread(cid)
-            if isinstance(ch, (discord.TextChannel, discord.Thread)):
-                return ch
-        if guild.system_channel is not None:
-            return guild.system_channel
-        return None
-
-    def _build_spontaneous_message(
-        self,
-        guild_id: int,
-        category: Optional[str] = None,
-    ) -> tuple[str, discord.AllowedMentions]:
-        if category is None:
-            roll = random.random()
-            if roll < 0.45:
-                category = "horoscope"
-            elif roll < 0.85:
-                category = "debate"
-            else:
-                category = "panic"
-
-        if category == "horoscope":
-            uid = self._pick_random_active_user_id(guild_id)
-            if uid is not None:
-                text = self.picker.pick("horoscope", HOROSCOPE_VIBE_MESSAGES).format(mention=f"<@{uid}>")
-                return text, discord.AllowedMentions(users=[discord.Object(id=uid)])
-            category = "debate"
-
-        if category == "panic":
-            return self.picker.pick("panic", FAKE_SYSTEM_PANIC_MESSAGES), discord.AllowedMentions.none()
-
-        if category == "dead":
-            return self.picker.pick("dead_chat", DEAD_CHAT_MESSAGES), discord.AllowedMentions.none()
-
-        return self.picker.pick("debate", DAILY_DEBATE_QUESTIONS), discord.AllowedMentions.none()
-
-    def _ensure_daily_spontaneous_schedule(self, guild_id: int, now: datetime) -> list[datetime]:
-        today_key = now.strftime("%Y-%m-%d")
-        existing = self._daily_spontaneous_schedule.get(guild_id)
-        if existing is not None and existing[0] == today_key:
-            return existing[1]
-
-        tz = now.tzinfo
-        d = now.date()
-        targets: list[datetime] = []
-
-        # Slot 1: afternoon (12:00 - 17:30)
-        slot1_min = random.randint(12 * 60, 17 * 60 + 30)
-        slot1 = datetime(d.year, d.month, d.day, slot1_min // 60, slot1_min % 60, tzinfo=tz)
-        if slot1 > now:
-            targets.append(slot1)
-
-        # Slot 2 (60% chance): evening (18:30 - 22:45)
-        if random.random() < 0.60:
-            slot2_min = random.randint(18 * 60 + 30, 22 * 60 + 45)
-            slot2 = datetime(d.year, d.month, d.day, slot2_min // 60, slot2_min % 60, tzinfo=tz)
-            if slot2 > now:
-                targets.append(slot2)
-
-        targets.sort()
-        self._daily_spontaneous_schedule[guild_id] = (today_key, targets)
-        return targets
-
-    async def run_spontaneous_tick(self, now: Optional[datetime] = None) -> list[tuple[int, str]]:
-        """Runs one check for dead-chat revives and scheduled daytime spontaneous messages."""
-        if not self.config.random_features_enabled:
-            return []
-
-        now = now or datetime.now(self.tz)
-        # Quiet hours guard: never send spontaneous messages between 23:00 and 10:59
-        if not (11 <= now.hour < 23):
-            return []
-
-        sent: list[tuple[int, str]] = []
-
-        for guild in self.guilds:
-            guild_id = guild.id
-            channel = self._resolve_guild_channel(guild)
-            if channel is None:
-                continue
-
-            # 1. Dead-chat revive check
-            last_human = self.last_human_message_at.get(guild_id)
-            if (
-                last_human is not None
-                and not self.dead_chat_revived.get(guild_id, False)
-                and (now - last_human) >= timedelta(hours=self.config.dead_chat_hours)
-            ):
-                text, mentions = self._build_spontaneous_message(guild_id, category="dead")
-                try:
-                    await channel.send(text, allowed_mentions=mentions)
-                    self.dead_chat_revived[guild_id] = True
-                    self.last_spontaneous_at[guild_id] = now
-                    sent.append((guild_id, "dead"))
-                    logger.info("🏜️ [%s] Dead-chat revive გაიგზავნა.", guild.name)
-                except discord.HTTPException as exc:
-                    logger.warning("[%s] Dead-chat revive ვერ გაიგზავნა: %s", guild.name, exc)
-                continue
-
-            # 2. Scheduled daily spontaneous event (horoscope / debate / rare fake panic)
-            if not self.config.spontaneous_daily_enabled:
-                continue
-
-            targets = self._ensure_daily_spontaneous_schedule(guild_id, now)
-            if not targets or now < targets[0]:
-                continue
-
-            # Pop all due targets (send at most one)
-            while targets and targets[0] <= now:
-                targets.pop(0)
-
-            last_spont = self.last_spontaneous_at.get(guild_id)
-            if last_spont is not None and (now - last_spont) < timedelta(hours=2):
-                continue
-
-            text, mentions = self._build_spontaneous_message(guild_id)
-            try:
-                await channel.send(text, allowed_mentions=mentions)
-                self.last_spontaneous_at[guild_id] = now
-                sent.append((guild_id, "spontaneous"))
-                logger.info("🎲 [%s] სპონტანური მესიჯი გაიგზავნა.", guild.name)
-            except discord.HTTPException as exc:
-                logger.warning("[%s] სპონტანური მესიჯი ვერ გაიგზავნა: %s", guild.name, exc)
-
-        return sent
-
-    async def _spontaneous_worker(self) -> None:
-        await self.wait_until_ready()
-        while not self.is_closed():
-            await asyncio.sleep(600)  # Check every 10 minutes
-            if self.is_closed():
-                break
-            try:
-                await self.run_spontaneous_tick()
-            except Exception:
-                logger.exception("შეცდომა სპონტანური მესიჯის შემოწმებისას")
-
-    async def _daily_announce_worker(self) -> None:
-        await self.wait_until_ready()
-        while not self.is_closed():
-            now = datetime.now(self.tz)
-            target = next_daily_run(now, self.config.announce_hour, self.config.announce_minute)
-            sleep_seconds = max(1.0, target.timestamp() - now.timestamp())
-            logger.info(
-                "⏰ შემდეგი Top Yapper გამოცხადება: %s (%s-ში)",
-                target.strftime("%Y-%m-%d %H:%M %Z"),
-                format_time_until(now, target),
-            )
-            await asyncio.sleep(sleep_seconds)
-
-            # Guard against waking a few milliseconds before target time
-            while not self.is_closed() and datetime.now(self.tz).timestamp() < target.timestamp():
-                await asyncio.sleep(0.5)
-
-            if self.is_closed():
-                break
-
-            try:
-                await self.announce_daily_top_yappers()
-            except Exception:
-                logger.exception("შეცდომა ყოველდღიური Top Yapper-ის გამოცხადებისას")
-
-    async def is_admin_or_owner_id(self, guild: discord.Guild, user_id: int) -> bool:
-        if user_id == guild.owner_id:
-            return True
-        member = guild.get_member(user_id)
-        if member is None:
-            try:
-                member = await guild.fetch_member(user_id)
-            except (discord.NotFound, discord.HTTPException):
-                return False
-        return member.guild_permissions.administrator
-
-    def _resolve_announce_channel(
-        self,
-        guild: discord.Guild,
-        winner_stats: UserYapStats,
-    ) -> Optional[discord.TextChannel | discord.Thread]:
-        candidate_ids = [
-            self.config.announce_channel_id,
-            self.store.last_channel.get(guild.id),
-            winner_stats.last_channel_id,
-        ]
-        for cid in candidate_ids:
-            if cid is None:
-                continue
-            ch = guild.get_channel_or_thread(cid)
-            if isinstance(ch, (discord.TextChannel, discord.Thread)):
-                return ch
-        if guild.system_channel is not None:
-            return guild.system_channel
-        return None
-
-    async def announce_daily_top_yappers(self, guild_filter_id: Optional[int] = None) -> Optional[str]:
-        now = datetime.now(self.tz)
-        date_label = current_round_date_label(now, self.config.announce_hour, self.config.announce_minute)
-
-        if guild_filter_id is not None:
-            yap_data, six_seven_data = self.store.pop_guild_daily(guild_filter_id)
-            snapshot = {guild_filter_id: yap_data}
-            six_seven_snapshot = {guild_filter_id: six_seven_data}
-        else:
-            snapshot, six_seven_snapshot = self.store.pop_all_daily()
-
-        last_summary: Optional[str] = None
-        guilds_archive: dict[str, dict] = {}
-        all_guild_ids = set(snapshot.keys()) | set(six_seven_snapshot.keys())
-
-        for guild_id in all_guild_ids:
-            users_map = snapshot.get(guild_id, {})
-            daily_67 = six_seven_snapshot.get(guild_id, {})
-            if not users_map and not daily_67:
-                continue
-
-            guild = self.get_guild(guild_id)
-            guild_name = guild.name if guild is not None else str(guild_id)
-
-            raw_ranked = sorted(
-                (
-                    (uid, stats)
-                    for uid, stats in users_map.items()
-                    if stats.chars >= self.config.yap_min_chars
-                    and uid not in self.config.ignore_user_ids
-                ),
-                key=lambda item: (item[1].chars, item[1].longest_message),
-                reverse=True,
-            )
-
-            ranked: list[tuple[int, UserYapStats]] = []
-            for uid, stats in raw_ranked:
-                if guild is not None and await self.is_admin_or_owner_id(guild, uid):
-                    logger.info("[%s] გამოტოვებულია Admin/Owner Top Yapper-დან: ID=%s", guild.name, uid)
-                    continue
-                ranked.append((uid, stats))
-
-            winner_id: Optional[int] = ranked[0][0] if ranked else None
-            leaderboard_archive = []
-            for rank_idx, (uid, stats) in enumerate(ranked, start=1):
-                username = stats.username
-                if not username and guild is not None:
-                    member = guild.get_member(uid)
-                    if member is not None:
-                        username = member.display_name
-                leaderboard_archive.append(
-                    {
-                        "rank": rank_idx,
-                        "user_id": str(uid),
-                        "username": username,
-                        "chars": stats.chars,
-                        "messages": stats.messages,
-                        "longest_message": stats.longest_message,
-                    }
-                )
-
-            guilds_archive[str(guild_id)] = {
-                "guild_name": guild_name,
-                "winner_user_id": str(winner_id) if winner_id is not None else None,
-                "yap_leaderboard": leaderboard_archive,
-                "six_seven": {
-                    "total": sum(daily_67.values()),
-                    "by_user": {str(uid): count for uid, count in sorted(daily_67.items(), key=lambda x: x[1], reverse=True)},
-                },
-            }
-
-            if guild is None or not ranked:
-                if guild is not None and not ranked:
-                    logger.info("[%s] დღეს არავის ჰქონდა მინიმუმ %d სიმბოლო.", guild.name, self.config.yap_min_chars)
-                continue
-
-            winner_id, winner_stats = ranked[0]
-            total_wins = self.store.increment_win(guild_id, winner_id)
-            next_expiry = next_daily_run(now, self.config.announce_hour, self.config.announce_minute)
-            self.store.grant_timeout_token(
-                guild_id=guild_id,
-                user_id=winner_id,
-                date_label=date_label,
-                expires_at=next_expiry,
-            )
-
-            logger.info(
-                "🏆 [%s] დღის Top Yapper: ID=%s (%d სიმბოლო, %d მესიჯი, მაქს=%d, სულ მოგებები=%d)",
-                guild.name,
-                winner_id,
-                winner_stats.chars,
-                winner_stats.messages,
-                winner_stats.longest_message,
-                total_wins,
-            )
-
-            lines = [
-                f"🏆🗣️ **დღის Top Yapper არის <@{winner_id}>!**",
-                f"დღეს ყველაზე გრძელი ტექსტები დაწერა — ჯამში **{winner_stats.chars}** სიმბოლო "
-                f"(**{winner_stats.messages}** მესიჯი, ყველაზე გრძელი: `{winner_stats.longest_message}` სიმბოლო).",
-                f"👑 სულ მოგებული დღეები: **{total_wins}**",
-                f"🔨 **პრიზი:** შემდეგ რაუნდამდე გაქვს **1 timeout** (მაქს. {MAX_PRIZE_TIMEOUT_MINUTES} წთ) ნებისმიერის წინააღმდეგ! "
-                f"გამოყენება: `!timeout @მომხმარებელი [წუთები 1-{MAX_PRIZE_TIMEOUT_MINUTES}] [მიზეზი]`",
-            ]
-
-            if len(ranked) > 1:
-                lines.append("")
-                lines.append("📊 **დღის ტოპ 5:**")
-                for idx, (uid, stats) in enumerate(ranked[:5], start=1):
-                    prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
-                    lines.append(
-                        f"{prefix} <@{uid}> — **{stats.chars}** სიმბოლო "
-                        f"(მაქს. მესიჯი: `{stats.longest_message}`, მესიჯები: {stats.messages})"
-                    )
-
-            top_67_uid: Optional[int] = None
-            top_67_count = 0
-            sorted_67 = sorted(
-                (
-                    (uid, count)
-                    for uid, count in daily_67.items()
-                    if uid not in self.config.ignore_user_ids and count > 0
-                ),
-                key=lambda item: item[1],
-                reverse=True,
-            )
-            daily_67_total = sum(count for _, count in sorted_67)
-            for uid, count in sorted_67:
-                if await self.is_admin_or_owner_id(guild, uid):
-                    logger.info("[%s] გამოტოვებულია Admin/Owner 6-7 ფარიდან: ID=%s", guild.name, uid)
-                    continue
-                top_67_uid = uid
-                top_67_count = count
-                break
-
-            if top_67_uid is not None:
-                self.store.grant_six_seven_shield(
-                    guild_id=guild_id,
-                    user_id=top_67_uid,
-                    date_label=date_label,
-                    expires_at=next_expiry,
-                )
-                lines.append("")
-                lines.append(
-                    f"🤷‍♂️ **დღის 6-7 ლიდერი:** <@{top_67_uid}> (**{top_67_count}-ჯერ** | დღეს სულ: **{daily_67_total}-ჯერ**)"
-                )
-                lines.append(
-                    "🛡️ **6-7 პრიზი:** შემდეგ რაუნდამდე გაქვს **1x Uno Reverse ფარი** — თუ Top Yapper-მა `!timeout` დაგადო, უკან მას დაუბრუნდება! 🔄"
-                )
-
-            lines.append("")
-            lines.append("🔄 დღის ლიდერბორდი განულდა — ახალი რაუნდი დაიწყო!")
-
-            last_summary = f"<@{winner_id}> ({winner_stats.chars} სიმბოლო)"
-
-            channel = self._resolve_announce_channel(guild, winner_stats)
-            if channel is None:
-                logger.warning("[%s] გამოცხადების არხი ვერ მოიძებნა — მიუთითე ANNOUNCE_CHANNEL_ID .env-ში.", guild.name)
-                continue
-
-            # Ping only the winners (Top Yapper and 6-7 Leader), not the rest of the leaderboard
-            ping_ids = {winner_id}
-            if top_67_uid is not None:
-                ping_ids.add(top_67_uid)
-            allowed_mentions = discord.AllowedMentions(users=[discord.Object(id=uid) for uid in ping_ids])
-            try:
-                await channel.send("\n".join(lines), allowed_mentions=allowed_mentions)
-            except discord.HTTPException as exc:
-                logger.warning("[%s] Top Yapper-ის გამოცხადება ვერ გაიგზავნა: %s", guild.name, exc)
-
-        self.store.save_daily_archive(
-            date_label=date_label,
-            archived_at=now.isoformat(timespec="seconds"),
-            guilds_archive=guilds_archive,
-        )
-
-        return last_summary
-
-
-def register_commands(bot: YapLeaderboardBot) -> None:
-    @bot.command(name="yapboard")
-    async def yapboard(ctx: commands.Context[YapLeaderboardBot]) -> None:
-        if ctx.guild is None:
-            return
-
-        now = datetime.now(bot.tz)
-        next_run = next_daily_run(now, bot.config.announce_hour, bot.config.announce_minute)
-        remaining = format_time_until(now, next_run)
-
-        guild_stats = bot.store.daily.get(ctx.guild.id, {})
-        prize_lines: list[str] = []
-        token = bot.store.timeout_tokens.get(ctx.guild.id)
-        if token is not None and not token.is_expired(now):
-            status_text = "გამოყენებულია ✅" if token.used else "აქტიურია 🔥"
-            prize_lines.append(f"🔨 დღის timeout უფლება: <@{token.user_id}> ({status_text})")
-        shield = bot.store.six_seven_shields.get(ctx.guild.id)
-        if shield is not None and not shield.is_expired(now):
-            shield_status = "გამოყენებულია ✅" if shield.used else "აქტიურია 🛡️"
-            prize_lines.append(f"🔄 6-7 Uno Reverse ფარი: <@{shield.user_id}> ({shield_status})")
-        token_line = ("\n" + "\n".join(prize_lines)) if prize_lines else ""
-
-        sorted_stats = sorted(
-            guild_stats.items(),
-            key=lambda item: (item[1].chars, item[1].longest_message),
-            reverse=True,
-        )
-        top: list[tuple[int, UserYapStats]] = []
-        for uid, stats in sorted_stats:
-            if uid in bot.config.ignore_user_ids:
-                continue
-            if await bot.is_admin_or_owner_id(ctx.guild, uid):
-                continue
-            top.append((uid, stats))
-            if len(top) >= 10:
-                break
-
-        watermark = bot.vip_watermark(ctx.author.id)
-        if not top:
-            await ctx.send(
-                f"🤫 დღეს ჯერჯერობით არავინ yap-ავს.\n"
-                f"⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}{watermark}",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
-        lines = ["🗣️ **დღის Yap ლიდერბორდი (სიმბოლოების მიხედვით):**"]
-        for idx, (uid, stats) in enumerate(top, start=1):
-            prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
-            lines.append(
-                f"{prefix} <@{uid}> — **{stats.chars}** სიმბოლო "
-                f"(ყველაზე გრძელი მესიჯი: `{stats.longest_message}`, მესიჯები: {stats.messages})"
-            )
-        lines.append(
-            f"\n⏰ Top Yapper გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{token_line}{watermark}"
-        )
-        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.command(name="yapwins")
-    async def yapwins(ctx: commands.Context[YapLeaderboardBot]) -> None:
-        if ctx.guild is None:
-            return
-
-        watermark = bot.vip_watermark(ctx.author.id)
-        guild_wins = bot.store.wins.get(ctx.guild.id, {})
-        if not guild_wins:
-            await ctx.send(f"👑 ჯერ არცერთი დღის Top Yapper არ გამოვლენილა.{watermark}")
-            return
-
-        top = sorted(guild_wins.items(), key=lambda item: item[1], reverse=True)[:10]
-        lines = ["👑 **ყველა დროის Top Yapper ჩემპიონები:**"]
-        for idx, (uid, count) in enumerate(top, start=1):
-            prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
-            lines.append(f"{prefix} <@{uid}> — **{count}** მოგება")
-        await ctx.send("\n".join(lines) + watermark, allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.command(name="67", aliases=["sixseven", "67board"])
-    async def six_seven_board(ctx: commands.Context[YapLeaderboardBot]) -> None:
-        if ctx.guild is None:
-            return
-
-        now = datetime.now(bot.tz)
-        next_run = next_daily_run(now, bot.config.announce_hour, bot.config.announce_minute)
-        remaining = format_time_until(now, next_run)
-
-        daily_map = bot.store.six_seven_daily.get(ctx.guild.id, {})
-        total_map = bot.store.six_seven_total.get(ctx.guild.id, {})
-
-        shield = bot.store.six_seven_shields.get(ctx.guild.id)
-        shield_line = ""
-        if shield is not None and not shield.is_expired(now):
-            shield_status = "გამოყენებულია ✅" if shield.used else "აქტიურია 🛡️"
-            shield_line = f"\n🔄 6-7 Uno Reverse ფარი: <@{shield.user_id}> ({shield_status})"
-
-        sorted_daily = sorted(daily_map.items(), key=lambda item: item[1], reverse=True)
-        eligible: list[tuple[int, int]] = []
-        for uid, count in sorted_daily:
-            if uid in bot.config.ignore_user_ids or count <= 0:
-                continue
-            if await bot.is_admin_or_owner_id(ctx.guild, uid):
-                continue
-            eligible.append((uid, count))
-
-        top = eligible[:10]
-        guild_daily = sum(count for _, count in eligible)
-        guild_total = sum(total_map.values())
-
-        watermark = bot.vip_watermark(ctx.author.id)
-        if not top:
-            total_note = f" *(სულ ისტორიაში: {guild_total}-ჯერ — ნახე `!67all`)*" if guild_total > 0 else ""
-            await ctx.send(
-                f"🤷‍♂️ დღეს ჯერ არავის გამოუყენებია **6-7**.{total_note}\n"
-                f"⏰ დღის 6-7 ლიდერი გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{shield_line}{watermark}",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
-        lines = [
-            f"🤷‍♂️ **დღის 6-7 ლიდერბორდი** (დღეს: **{guild_daily}-ჯერ** | სულ ისტორიაში: **{guild_total}-ჯერ**):"
-        ]
-        for idx, (uid, count) in enumerate(top, start=1):
-            prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
-            user_all = total_map.get(uid, count)
-            lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ** *(სულ: {user_all})*")
-        lines.append(
-            f"\n⏰ დღის 6-7 ლიდერი გამოვლინდება **{bot.config.announce_hour:02d}:{bot.config.announce_minute:02d}**-ზე ({remaining}-ში).{shield_line}{watermark}"
-        )
-        await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.command(name="67all")
-    async def six_seven_all(ctx: commands.Context[YapLeaderboardBot]) -> None:
-        if ctx.guild is None:
-            return
-
-        watermark = bot.vip_watermark(ctx.author.id)
-        total_map = bot.store.six_seven_total.get(ctx.guild.id, {})
-        if not total_map:
-            await ctx.send(f"🤷‍♂️ ჯერ არავის გამოუყენებია **6-7** ამ სერვერზე.{watermark}")
-            return
-
-        guild_total = sum(total_map.values())
-        top = sorted(total_map.items(), key=lambda item: item[1], reverse=True)[:10]
-        lines = [f"🏆 **6-7 ყველა დროის სტატისტიკა** (სულ სერვერზე: **{guild_total}-ჯერ**):"]
-        for idx, (uid, count) in enumerate(top, start=1):
-            prefix = MEDALS[idx - 1] if idx <= len(MEDALS) else f"{idx}."
-            lines.append(f"{prefix} <@{uid}> — **{count}-ჯერ**")
-        await ctx.send("\n".join(lines) + watermark, allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.command(name="timeout", aliases=["to"])
-    async def prize_timeout(
-        ctx: commands.Context[YapLeaderboardBot],
-        member: discord.Member,
-        *,
-        args: str = "",
-    ) -> None:
-        if ctx.guild is None:
-            return
-
-        async with bot.timeout_lock:
-            now = datetime.now(bot.tz)
-            token = bot.store.timeout_tokens.get(ctx.guild.id)
-
-            if token is None or token.is_expired(now):
-                await ctx.send("❌ ამჟამად არავის აქვს აქტიური Top Yapper-ის timeout უფლება.")
-                return
-
-            if token.user_id != ctx.author.id:
-                if token.used:
-                    await ctx.send(
-                        f"🚫 ეს უფლება წინა დღის Top Yapper-ს (<@{token.user_id}>) ჰქონდა და უკვე გამოყენებულია.",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                else:
-                    await ctx.send(
-                        f"🚫 timeout-ის უფლება ახლა მხოლოდ Top Yapper-ს (<@{token.user_id}>) აქვს!",
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                return
-
-            if token.used:
-                await ctx.send("❌ შენი 1 timeout უკვე გამოყენებული გაქვს — დაელოდე შემდეგ გამარჯვებას!")
-                return
-
-            minutes, reason = parse_timeout_args(args)
-            if minutes < 1 or minutes > MAX_PRIZE_TIMEOUT_MINUTES:
-                await ctx.send(
-                    f"⚠️ ხანგრძლივობა უნდა იყოს **1-დან {MAX_PRIZE_TIMEOUT_MINUTES} წუთამდე** "
-                    f"(შენი timeout უფლება არ დახარჯულა)."
-                )
-                return
-
-            if member.bot:
-                await ctx.send("🤖 ბოტზე timeout-ს ვერ დაადებ (უფლება არ დახარჯულა).")
-                return
-
-            if member.id == ctx.author.id:
-                await ctx.send("😅 საკუთარ თავზე timeout რად გინდა? (უფლება არ დახარჯულა).")
-                return
-
-            if member.is_timed_out():
-                await ctx.send(f"ℹ️ {member.mention} უკვე timeout-ზეა (უფლება არ დახარჯულა).", allowed_mentions=discord.AllowedMentions.none())
-                return
-
-            # Check if target holds an active 6-7 Uno Reverse Shield!
-            shield = bot.store.six_seven_shields.get(ctx.guild.id)
-            if (
-                shield is not None
-                and not shield.is_expired(now)
-                and not shield.used
-                and shield.user_id == member.id
-            ):
-                bot.store.mark_six_seven_shield_used(ctx.guild.id)
-                bot.store.mark_timeout_token_used(ctx.guild.id)
-
-                reflected = False
-                reflect_err = ""
-                if isinstance(ctx.author, discord.Member):
-                    can_reflect, reflect_err = can_timeout_member(ctx.guild, ctx.author)
-                    if can_reflect:
-                        try:
-                            await ctx.author.timeout(
-                                timedelta(minutes=minutes),
-                                reason=f"6-7 Uno Reverse Shield ({member})",
-                            )
-                            reflected = True
-                        except discord.Forbidden:
-                            reflect_err = "Discord-მა დაბლოკა timeout (როლების იერარქია/უფლება)."
-                        except discord.HTTPException as exc:
-                            logger.error("HTTP შეცდომა Uno Reverse timeout-ის დროს: %s", exc)
-                            reflect_err = "Discord API შეცდომა."
-
-                logger.info(
-                    "🔄 [%s] 6-7 Uno Reverse! %s-ს ფარმა აისხლიტა %s-ს %d წთ timeout (reflected=%s)",
-                    ctx.guild.name,
-                    member,
-                    ctx.author,
-                    minutes,
-                    reflected,
-                )
-                if reflected:
-                    await ctx.send(
-                        f"🔄🛡️ **6-7 UNO REVERSE!**\n"
-                        f"{ctx.author.mention}-მ სცადა {member.mention}-ზე timeout-ის დადება, მაგრამ **6-7 ფარმა** აისხლიტა!\n"
-                        f"🔨 **{minutes} წუთიანი timeout** უკან დაუბრუნდა {ctx.author.mention}-ს! 😂🔇"
-                    )
-                else:
-                    await ctx.send(
-                        f"🔄🛡️ **6-7 UNO REVERSE!**\n"
-                        f"{member.mention}-ს **6-7 ფარმა** დაბლოკა {ctx.author.mention}-ს timeout!\n"
-                        f"*(უკან დაგიბრუნებდი {minutes} წუთით, მაგრამ {reflect_err} — სამაგიეროდ შენი timeout უფლება მაინც დაიწვა 😂)*"
-                    )
-                return
-
-            ok, err_reason = can_timeout_member(ctx.guild, member)
-            if not ok:
-                await ctx.send(
-                    f"❌ {member.mention}-ზე timeout ვერ დაიდება: {err_reason}\n"
-                    f"*(შენი timeout უფლება არ დახარჯულა — შეგიძლია სხვაზე გამოიყენო.)*",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-
-            audit_reason = (
-                f"Top Yapper ({ctx.author}) prize timeout: {reason}"
-                if reason
-                else f"Top Yapper ({ctx.author}) prize timeout"
-            )
-            try:
-                await member.timeout(timedelta(minutes=minutes), reason=audit_reason)
-            except discord.Forbidden:
-                await ctx.send(
-                    "❌ Discord-მა დაბლოკა timeout — გადაამოწმე ბოტის უფლება და როლის პოზიცია (უფლება არ დახარჯულა)."
-                )
-                return
-            except discord.HTTPException as exc:
-                logger.error("HTTP შეცდომა !timeout-ის დროს: %s", exc)
-                await ctx.send("❌ Discord API შეცდომა — სცადე თავიდან (უფლება არ დახარჯულა).")
-                return
-
-            bot.store.mark_timeout_token_used(ctx.guild.id)
-            logger.info(
-                "🔨 [%s] Top Yapper %s-მ timeout დაადო %s-ს (%d წთ, მიზეზი=%r)",
-                ctx.guild.name,
-                ctx.author,
-                member,
-                minutes,
-                reason,
-            )
-
-            reason_line = f"\n💬 მიზეზი: *{reason}*" if reason else ""
-            await ctx.send(
-                f"🔨👑 **Top Yapper-ის ძალა ამოქმედდა!**\n"
-                f"{ctx.author.mention}-მ {member.mention}-ს დაადო **{minutes} წუთიანი timeout** 🔇{reason_line}"
-            )
-
-    @bot.command(name="ask")
-    async def ask_ai(ctx: commands.Context[YapLeaderboardBot], *, question: str = "") -> None:
-        if ctx.guild is None:
-            return
-        if not question.strip():
-            await ctx.send("ℹ️ გამოყენება: `!ask შენი კითხვა` *(ან უბრალოდ დამთაგე `@`)*")
-            return
-        await bot.handle_direct_ai_reply(ctx.message, question.strip())
-
-    @bot.command(name="gif")
-    async def send_ai_gif(ctx: commands.Context[YapLeaderboardBot], *, topic: str = "") -> None:
-        if ctx.guild is None:
-            return
-        if contains_self_harm_signal(topic):
-            await ctx.send(SELF_HARM_SUPPORT_MESSAGE)
-            return
-        now = datetime.now(bot.tz)
-        last_user = bot.last_ai_user_at.get(ctx.author.id)
-        user_cd = timedelta(seconds=bot.config.deepseek_user_cooldown_seconds)
-        if last_user is not None and (now - last_user) < user_cd:
-            return
-        bot.last_ai_user_at[ctx.author.id] = now
-
-        prompt_text = (
-            f"{ctx.author.display_name} wants a reaction GIF for: {topic.strip()}"
-            if topic.strip()
-            else f"{ctx.author.display_name} wants a funny reaction GIF matching the recent chat conversation."
-        )
-        gif_url, _, err = await bot.generate_thematic_gif(
-            channel_id=ctx.channel.id,
-            prompt_text=prompt_text,
-            now=now,
-            allow_none=False,
-            is_vip=bot.is_vip_target(ctx.author.id),
-            user_id=ctx.author.id,
-        )
-        if gif_url:
-            await ctx.send(gif_url)
-        elif err:
-            await ctx.send(f"❌ {err}")
-        else:
-            await ctx.send("🤷‍♂️ ამ თემაზე შესაბამისი GIF ვერ შეირჩა.")
-
-    @bot.command(name="aiusage", aliases=["aistats", "aitokens", "aiusers"])
-    async def ai_usage(ctx: commands.Context[YapLeaderboardBot]) -> None:
-        now = datetime.now(bot.tz)
-        if bot.store.ai_usage.rollover(now):
-            bot.store.save()
-        u = bot.store.ai_usage
-        status = f"ჩართულია ✅ (`{bot.config.deepseek_model}` | GIF: `{bot.config.deepseek_gif_model}`)" if bot.deepseek.is_configured else "გამორთულია ❌ (`DEEPSEEK_API_KEY` ცარიელია)"
-        gif_status = (
-            f"ჩართულია ✅ (`{bot.gif_client.provider_name}`)"
-            if (bot.config.ai_gif_enabled and bot.deepseek.is_configured and bot.gif_client.is_configured)
-            else "გამორთულია ❌ (საჭიროა `DEEPSEEK_API_KEY` + `GIPHY_API_KEY` ან `KLIPY_API_KEY`)"
-        )
-        daily_lim = f"{bot.config.deepseek_daily_token_limit:,}" if bot.config.deepseek_daily_token_limit > 0 else "ულიმიტო"
-        monthly_lim = f"{bot.config.deepseek_monthly_token_limit:,}" if bot.config.deepseek_monthly_token_limit > 0 else "ულიმიტო"
-        uid_key = str(ctx.author.id)
-        u_reqs = u.user_day_requests.get(uid_key, 0)
-        u_toks = u.user_day_tokens.get(uid_key, 0)
-        u_req_lim = f"{bot.config.deepseek_user_daily_request_limit}" if bot.config.deepseek_user_daily_request_limit > 0 else "∞"
-        u_tok_lim = f"{bot.config.deepseek_user_daily_token_limit:,}" if bot.config.deepseek_user_daily_token_limit > 0 else "∞"
-        watermark = bot.vip_watermark(ctx.author.id)
-
-        lines = [
-            f"🤖 **DeepSeek AI სტატუსი:** {status}",
-            f"🎬 **AI GIF-ები:** {gif_status}",
-            f"📅 **სერვერი დღეს ({u.day}):** `{u.day_tokens:,}` / `{daily_lim}` ტოკენი ({u.day_requests} მოთხოვნა)",
-            f"👤 **შენ დღეს:** `{u_reqs}` / `{u_req_lim}` მოთხოვნა | `{u_toks:,}` / `{u_tok_lim}` ტოკენი",
-            f"🗓️ **თვეში ({u.month}):** `{u.month_tokens:,}` / `{monthly_lim}` ტოკენი ({u.month_requests} მოთხოვნა)",
-            f"🔒 **მაქს. პასუხი:** `{bot.config.deepseek_max_output_tokens}` ტოკენი | **სულ ისტორიაში:** `{u.total_tokens:,}` ტოკენი",
-        ]
-
-        if u.user_day_requests:
-            ranked_users = sorted(
-                u.user_day_requests.items(),
-                key=lambda item: (item[1], u.user_day_tokens.get(item[0], 0)),
-                reverse=True,
-            )[:10]
-            lines.append("")
-            lines.append("👥 **დღეს თითო იუზერზე (პირდაპირი AI მოთხოვნები):**")
-            for idx, (uid_str, req_count) in enumerate(ranked_users, start=1):
-                tok_count = u.user_day_tokens.get(uid_str, 0)
-                lines.append(
-                    f"{idx}. <@{uid_str}> — **{req_count}** / `{u_req_lim}` მოთხოვნა (`{tok_count:,}` ტოკენი)"
-                )
-
-        await ctx.send("\n".join(lines) + watermark, allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.command(name="incident")
-    async def log_incident(ctx: commands.Context[YapLeaderboardBot], *, summary: str = "") -> None:
-        if ctx.guild is None:
-            return
-        if not summary.strip():
-            await ctx.send("ℹ️ გამოყენება: `!incident <რა დაემართა>` (მაგ. `!incident კვადრატის ფართობი ვერ დათვალა`)")
-            return
-        now = datetime.now(bot.tz)
-        date_str = now.strftime("%Y-%m-%d")
-        entry = bot.store.add_vip_incident(
-            guild_id=ctx.guild.id,
-            summary=summary.strip(),
-            reported_by=ctx.author.display_name,
-            date_str=date_str,
-        )
-        report = format_incident_report(
-            incident_id=int(entry["id"]),
-            summary=str(entry["summary"]),
-            reported_by=str(entry["reported_by"]),
-            date_str=date_str,
-        )
-        await ctx.send(report + bot.vip_watermark(ctx.author.id), allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.command(name="incidents")
-    async def list_incidents(ctx: commands.Context[YapLeaderboardBot]) -> None:
-        if ctx.guild is None:
-            return
-        incidents = bot.store.vip_incidents.get(ctx.guild.id, [])
-        catch_count = bot.store.vip_catchphrase_count.get(ctx.guild.id, 0)
-        watermark = bot.vip_watermark(ctx.author.id)
-        if not incidents and catch_count == 0:
-            await ctx.send(f"📋 ჯერ არცერთი Post-Mortem ინციდენტი არ დაფიქსირებულა.{watermark}")
-            return
-
-        lines = [
-            f"📋 **Post-Mortem ინციდენტების არქივი** (სულ: **{len(incidents)}** | *„ვის არ მოსვლია“*: **{catch_count}-ჯერ**):"
-        ]
-        for item in incidents[-10:]:
-            lines.append(f"`#{item['id']}` [{item['date']}] **{item['summary']}** *(ჩაწერა: {item['reported_by']})*")
-        await ctx.send("\n".join(lines) + watermark, allowed_mentions=discord.AllowedMentions.none())
-
-    @bot.command(name="viptest")
-    @commands.has_permissions(administrator=True)
-    async def vip_test(ctx: commands.Context[YapLeaderboardBot], mode: str = "") -> None:
-        if ctx.guild is None:
-            return
-        target_id = bot.config.vip_target_user_id or ctx.author.id
-        m = mode.strip().lower()
-        if m == "captcha":
-            await bot.launch_vip_captcha(
-                channel=ctx.channel,
-                guild_id=ctx.guild.id,
-                channel_id=ctx.channel.id,
-                target_user_id=target_id,
-            )
-        elif m == "crash":
-            await ctx.send(bot.picker.pick("vip_crash_log", VIP_CRASH_LOGS))
-        elif m == "detector":
-            pct = round(random.uniform(89.3, 99.8), 1)
-            await ctx.send(
-                bot.picker.pick("vip_ai_detector", VIP_AI_DETECTOR_TEMPLATES).format(
-                    pct=pct,
-                    human_pct=round(100.0 - pct, 1),
-                )
-            )
-        elif m == "entrance":
-            await ctx.send(
-                bot.picker.pick("vip_entrance", VIP_ENTRANCE_ALERTS).format(mention=f"<@{target_id}>"),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        elif m == "tech":
-            _, replies = random.choice(VIP_TECH_TRIGGERS)
-            await ctx.send(random.choice(replies))
-        elif m == "watermark":
-            await ctx.send(bot.picker.pick("vip_watermark", VIP_COMMAND_WATERMARKS))
-        elif m == "ai":
-            text, err = await bot.generate_ai_reply(
-                channel_id=ctx.channel.id,
-                prompt_text="Go და Zig ჯობია ყველაფერს, CSS და Python ნაგავია.",
-                mode="roast",
-                system_prompt_override=VIP_ANTI_PURIST_SYSTEM_PROMPT,
-            )
-            await ctx.send(text or f"❌ {err}", allowed_mentions=discord.AllowedMentions.none())
-        else:
-            await ctx.send(
-                "ℹ️ კატეგორიები: `!viptest [captcha | crash | detector | entrance | tech | watermark | ai]`"
-            )
-
-    @bot.command(name="yapnow")
-    @commands.has_permissions(administrator=True)
-    async def yapnow(ctx: commands.Context[YapLeaderboardBot]) -> None:
-        if ctx.guild is None:
-            return
-        result = await bot.announce_daily_top_yappers(guild_filter_id=ctx.guild.id)
-        if result is None:
-            await ctx.send("ℹ️ დღეს ჯერ არავინ იყო ლიდერბორდში.")
-
-    @bot.command(name="yapreset")
-    @commands.has_permissions(administrator=True)
-    async def yapreset(ctx: commands.Context[YapLeaderboardBot]) -> None:
-        if ctx.guild is None:
-            return
-        bot.store.pop_guild_daily(ctx.guild.id)
-        await ctx.send("🔄 დღის ლიდერბორდი გასუფთავდა.")
-
-    @bot.command(name="randomtest")
-    @commands.has_permissions(administrator=True)
-    async def randomtest(ctx: commands.Context[YapLeaderboardBot], category: str = "") -> None:
-        if ctx.guild is None:
-            return
-        cat = category.strip().lower()
-        if cat in {"roast", "general"}:
-            await ctx.send(bot.picker.pick("general_roast", GENERAL_ROAST_REPLIES))
-        elif cat == "essay":
-            await ctx.send(bot.picker.pick("essay", ESSAY_ROAST_REPLIES))
-        elif cat in {"night", "late"}:
-            await ctx.send(bot.picker.pick("late_night", LATE_NIGHT_REPLIES))
-        elif cat in {"swear", "gineba"}:
-            await ctx.send(bot.picker.pick("keyword_swear", KEYWORD_TRIGGERS[-1][1]))
-        elif cat in {"dead", "horoscope", "debate", "panic", ""}:
-            text, mentions = bot._build_spontaneous_message(ctx.guild.id, category=cat or None)
-            await ctx.send(text, allowed_mentions=mentions)
-        else:
-            await ctx.send(
-                "ℹ️ კატეგორიები: `!randomtest [roast | essay | night | swear | dead | horoscope | debate | panic]`"
-            )
-
-    @bot.event
-    async def on_command_error(ctx: commands.Context[YapLeaderboardBot], error: commands.CommandError) -> None:
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
         if isinstance(error, commands.CommandNotFound):
             return
-        if isinstance(error, commands.MissingPermissions):
-            await ctx.send("🚫 ამ ბრძანებისთვის Administrator უფლებაა საჭირო.")
+        if isinstance(error, commands.NoPrivateMessage):
+            await ctx.reply("ეს ბრძანება მხოლოდ სერვერზე მუშაობს.")
             return
-        if isinstance(error, commands.MissingRequiredArgument) and ctx.command and ctx.command.name == "timeout":
-            await ctx.send(
-                f"ℹ️ გამოყენება: `!timeout @მომხმარებელი [წუთები 1-{MAX_PRIZE_TIMEOUT_MINUTES}] [მიზეზი]`"
-            )
+        if isinstance(error, commands.MissingPermissions):
+            await ctx.reply("🚫 ამ ბრძანებისთვის საჭიროა Administrator უფლება.")
             return
         if isinstance(error, commands.MemberNotFound):
-            await ctx.send("❌ ეგეთი მომხმარებელი ვერ მოიძებნა — დათაგე `@`-ით (მაგ. `!timeout @user 10`).")
+            await ctx.reply("❌ მომხმარებელი ვერ მოიძებნა — მონიშნე `@user`-ით.")
             return
-        logger.error("ბრძანების შეცდომა (%s): %s", ctx.command, error)
+        if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
+            await ctx.reply(f"❓ არასწორი ფორმატი. ბრძანებების სანახავად დაწერე `!help`.")
+            return
+        if isinstance(error, commands.CommandOnCooldown):
+            await ctx.reply(f"⏳ დაელოდე {format_duration_short(int(error.retry_after))}.")
+            return
+        logger.exception("ბრძანების შეცდომა (%s): %s", ctx.command, error)
+
+    # ------------------------------------------------------------------
+    # Daily Recap (23:59)
+    # ------------------------------------------------------------------
+    async def _daily_recap_worker(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            now = self.now()
+            nxt = next_daily_run(now, self.announce_hour, self.announce_minute)
+            wait_sec = max(1.0, (nxt - now).total_seconds())
+            logger.info(
+                "⏰ შემდეგი დღის შეჯამება: %s (%s-ში)",
+                nxt.strftime("%Y-%m-%d %H:%M %Z"),
+                format_duration_short(int(wait_sec)),
+            )
+            await asyncio.sleep(wait_sec)
+            try:
+                await self.run_daily_recap()
+            except Exception as exc:
+                logger.exception("დღის შეჯამების შეცდომა: %s", exc)
+            await asyncio.sleep(2.0)
+
+    def _resolve_recap_channel(self, guild: discord.Guild) -> Optional[discord.TextChannel]:
+        if self.announce_channel_id is not None:
+            ch = guild.get_channel(self.announce_channel_id)
+            if isinstance(ch, discord.TextChannel) and ch.permissions_for(guild.me).send_messages:
+                return ch
+        last_cid = self.store.last_channel.get(guild.id)
+        if last_cid is not None:
+            ch = guild.get_channel(last_cid)
+            if isinstance(ch, discord.TextChannel) and ch.permissions_for(guild.me).send_messages:
+                return ch
+        for ch in guild.text_channels:
+            if ch.permissions_for(guild.me).send_messages:
+                return ch
+        return None
+
+    def _build_recap_embed(
+        self,
+        guild_id: int,
+        stats: DailyRecapStats,
+        date_label: str,
+    ) -> discord.Embed:
+        embed = discord.Embed(
+            title=f"🌙 დღის შეჯამება — {date_label}",
+            color=0x5865F2,
+        )
+
+        # Activity
+        total_msgs = sum(stats.messages_by_user.values())
+        if total_msgs > 0:
+            top_uid_str, top_count = max(stats.messages_by_user.items(), key=lambda x: x[1])
+            embed.add_field(
+                name="💬 ჩატის ლიდერი",
+                value=f"<@{top_uid_str}> — **{top_count:,}** მესიჯი (სულ სერვერზე: `{total_msgs:,}`)",
+                inline=False,
+            )
+
+        # Casino
+        if stats.casino_rounds > 0:
+            casino_lines = [f"ითამაშეს **{stats.casino_rounds}** რაუნდი"]
+            if stats.biggest_win_user_id is not None and stats.biggest_win_amount > 0:
+                casino_lines.append(
+                    f"🏆 დღის მოგება: <@{stats.biggest_win_user_id}> (**+{stats.biggest_win_amount:,}{CURRENCY}**)"
+                )
+            if stats.biggest_loss_user_id is not None and stats.biggest_loss_amount > 0:
+                casino_lines.append(
+                    f"💀 დღის წაგება: <@{stats.biggest_loss_user_id}> (**-{stats.biggest_loss_amount:,}{CURRENCY}**)"
+                )
+            embed.add_field(name="🎰 კაზინო", value="\n".join(casino_lines), inline=False)
+
+        # Court, Quotes, Predictions
+        activity_parts: list[str] = []
+        if stats.court_cases > 0:
+            activity_parts.append(f"⚖️ სასამართლო: **{stats.court_cases}** საქმე")
+        if stats.quotes_added > 0:
+            activity_parts.append(f"📜 ახალი ციტატა: **{stats.quotes_added}**")
+        if stats.bets_resolved > 0:
+            activity_parts.append(f"📊 დახურული ფსონი: **{stats.bets_resolved}**")
+        if activity_parts:
+            embed.add_field(name="🏛️ დღის მოვლენები", value=" • ".join(activity_parts), inline=False)
+
+        if self.scapegoat_user_id and (stats.scapegoat_blames > 0 or stats.scapegoat_asm_tickets > 0):
+            sg_parts: list[str] = []
+            if stats.scapegoat_blames > 0:
+                sg_parts.append(f"დაისაჯა **{stats.scapegoat_blames}**-ჯერ")
+            if stats.scapegoat_asm_tickets > 0:
+                sg_parts.append(f"Assembly დავალება: **{stats.scapegoat_asm_tickets}**")
+            embed.add_field(
+                name=f"🐐 {self.scapegoat_name}-ის დღის ანგარიში",
+                value=" • ".join(sg_parts),
+                inline=False,
+            )
+
+        # Richest member
+        guild_users = self.store.users.get(guild_id, {})
+        if guild_users:
+            richest_uid, richest_profile = max(guild_users.items(), key=lambda kv: kv[1].balance)
+            embed.add_field(
+                name="👑 სერვერის ყველაზე მდიდარი",
+                value=f"<@{richest_uid}> — **{richest_profile.balance:,}{CURRENCY}**",
+                inline=False,
+            )
+
+        embed.set_footer(text="Bot v2.0 • დაწერე !help თამაშების სანახავად")
+        return embed
+
+    async def run_daily_recap(self, guild_id: Optional[int] = None) -> int:
+        """Posts daily recap embed for active guilds and archives to v2_history/."""
+        now = self.now()
+        date_label = current_round_date_label(now, self.announce_hour)
+        popped = self.store.pop_daily_stats(guild_id=guild_id)
+        archive_payload: dict[str, dict] = {}
+        sent_count = 0
+
+        for gid, stats in popped.items():
+            has_activity = (
+                bool(stats.messages_by_user)
+                or stats.casino_rounds > 0
+                or stats.court_cases > 0
+                or stats.quotes_added > 0
+                or stats.bets_resolved > 0
+                or stats.scapegoat_blames > 0
+                or stats.scapegoat_asm_tickets > 0
+            )
+            if not has_activity:
+                continue
+
+            archive_payload[str(gid)] = {
+                "total_messages": sum(stats.messages_by_user.values()),
+                "messages_by_user": stats.messages_by_user,
+                "casino_rounds": stats.casino_rounds,
+                "biggest_win_user_id": stats.biggest_win_user_id,
+                "biggest_win_amount": stats.biggest_win_amount,
+                "biggest_loss_user_id": stats.biggest_loss_user_id,
+                "biggest_loss_amount": stats.biggest_loss_amount,
+                "court_cases": stats.court_cases,
+                "quotes_added": stats.quotes_added,
+                "bets_resolved": stats.bets_resolved,
+                "scapegoat_blames": stats.scapegoat_blames,
+                "scapegoat_asm_tickets": stats.scapegoat_asm_tickets,
+            }
+
+            guild = self.get_guild(gid)
+            if guild is None:
+                continue
+            channel = self._resolve_recap_channel(guild)
+            if channel is None:
+                continue
+
+            embed = self._build_recap_embed(gid, stats, date_label)
+            try:
+                await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                sent_count += 1
+            except discord.HTTPException as exc:
+                logger.warning("დღის შეჯამების გაგზავნა ვერ მოხერხდა (guild=%s): %s", gid, exc)
+
+        if archive_payload:
+            saved_path = self.store.save_daily_archive(
+                date_label=date_label,
+                archived_at=now.isoformat(timespec="seconds"),
+                summary_by_guild=archive_payload,
+            )
+            if saved_path:
+                logger.info("📦 დღის არქივი შენახულია: %s", saved_path.name)
+
+        return sent_count
+
+    # ------------------------------------------------------------------
+    # DeepSeek AI Judge helper
+    # ------------------------------------------------------------------
+    async def _generate_judge_comment(
+        self,
+        requester_id: int,
+        charge: str,
+        verdict: str,
+        guilty_votes: int,
+        not_guilty_votes: int,
+        fine: int,
+        used_lawyer: bool,
+        is_scapegoat_defendant: bool = False,
+    ) -> Optional[str]:
+        if self.deepseek is None or not self.deepseek.is_configured:
+            return None
+        now = self.now()
+        ok, _ = self.store.can_use_ai(
+            now=now,
+            daily_limit=self.ai_daily_token_limit,
+            monthly_limit=self.ai_monthly_token_limit,
+            user_id=requester_id,
+            user_daily_req_limit=self.ai_user_daily_request_limit,
+            user_daily_token_limit=self.ai_user_daily_token_limit,
+        )
+        if not ok:
+            return None
+
+        verdict_label = "GUILTY" if verdict == "guilty" else "NOT GUILTY (false accusation)"
+        lawyer_note = " Defendant used a private lawyer to cut the fine in half." if used_lawyer else ""
+        scapegoat_note = (
+            f" Running friend-group inside joke: the defendant ({self.scapegoat_name}) is always blamed for absurd things "
+            "and playfully told to rewrite apps/websites in Assembly — weave a lighthearted Assembly joke into the verdict."
+            if is_scapegoat_defendant
+            else ""
+        )
+        prompt = (
+            f"Charge: {charge}\n"
+            f"Jury votes: {guilty_votes} guilty vs {not_guilty_votes} not guilty.\n"
+            f"Verdict: {verdict_label}. Fine transferred: {fine} {CURRENCY}.{lawyer_note}{scapegoat_note}\n"
+            "Deliver the judge's funny 2-sentence verdict commentary in Georgian."
+        )
+        result = await self.deepseek.generate_reply(
+            prompt_text=prompt,
+            mode="chat",
+            max_tokens_override=120,
+            system_prompt_override=JUDGE_SYSTEM_PROMPT,
+        )
+        if result is None:
+            return None
+        self.store.record_ai_usage(now, result.total_tokens, user_id=requester_id)
+        return result.text or None
+
+    # ------------------------------------------------------------------
+    # Commands Registration
+    # ------------------------------------------------------------------
+    def _register_commands(self) -> None:
+        # ---- HELP ----
+        @self.command(name="help", aliases=["ჰელპ", "ბრძანებები"])
+        async def help_cmd(ctx: commands.Context) -> None:
+            embed = discord.Embed(
+                title="🤖 ბოტი v2.0 — ბრძანებების სია",
+                description="ჩატში სპამი გამორთულია — ბოტი მხოლოდ ბრძანებებზე და ღილაკებზე მუშაობს (+ 23:59 დღის შეჯამება).",
+                color=0x5865F2,
+            )
+            embed.add_field(
+                name="💰 ეკონომიკა და მაღაზია",
+                value=(
+                    "`!bal [@user]` — ბალანსი და ინვენტარი\n"
+                    "`!daily` — დღიური ბონუსი (სტრიქით იზრდება)\n"
+                    "`!work` — გამომუშავება (30 წთ cooldown)\n"
+                    "`!pay @user <თანხა>` — გადარიცხვა\n"
+                    "`!rob @user` — ძარცვის მცდელობა (ფარი ბლოკავს!)\n"
+                    "`!rich` — სერვერის ტოპ მდიდრები\n"
+                    "`!shop` / `!buy <item>` — მაღაზია (`shield`, `lawyer`, `nick`, `jail`)\n"
+                    "`!setnick @user <სახელი>` / `!jail @user` — ბილეთების გამოყენება"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="🎰 კაზინო, დუელი და ფსონები",
+                value=(
+                    "`!bj <თანხა|all|half>` — ბლექჯეკი (ღილაკებით)\n"
+                    "`!rl <თანხა> <წითელი|შავი|მწვანე|ლუწი|კენტი|0-36>` — რულეტკა\n"
+                    "`!cf <თანხა> [არიოლი|რეშკა]` — მონეტა 50/50\n"
+                    "`!duel @user <თანხა>` — 1v1 დუელი ღილაკებით\n"
+                    "`!bet <კითხვა>` — მეგობრული ფსონი (კი/არა)\n"
+                    "`!betin <id> <კი|არა> <თანხა>` • `!betclose <id> <კი|არა|გაუქმება>` • `!bets`"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="⚖️ სასამართლო და შიდა ხუმრობები",
+                value=(
+                    "`!sue @user <ბრალდება>` — სხდომის გახსნა (60 წმ ხმის მიცემა + AI განაჩენი)\n"
+                    "`!cases` — ბოლო საქმეების არქივი\n"
+                    f"`!blame [მიზეზი]` — {self.scapegoat_name}-ის დასჯის ორდერი (+ მრიცხველი)\n"
+                    f"`!asm [პროექტი]` — „დაწერე Assembly-ში“ Jira ბილეთი ({self.scapegoat_name}-ზე)"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="📜 ციტატების მუზეუმი",
+                value=(
+                    "`!quote` (მესიჯზე Reply-ით) ან `!quote @user <ტექსტი>` — შენახვა\n"
+                    "`!q [id]` — შემთხვევითი (ან კონკრეტული) ციტატა\n"
+                    "`!quotes [გვერდი]` — ყველა ციტატა\n"
+                    "`!who` — გამოიცანი ვინ თქვა (+150₾)"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="🤖 AI & სისტემა",
+                value=(
+                    "`!ask <კითხვა>` — DeepSeek AI-სთან კითხვა\n"
+                    "`!aiusage` — AI ტოკენების და მომხმარებლების სტატისტიკა\n"
+                    "`!recapnow` — დღის შეჯამების ხელით გაშვება (Admin)"
+                ),
+                inline=False,
+            )
+            await ctx.send(embed=embed)
+
+        # ---- ECONOMY ----
+        @self.command(name="balance", aliases=["bal", "ფული", "ბალანსი"])
+        @commands.guild_only()
+        async def balance_cmd(ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+            assert ctx.guild is not None
+            target = member or ctx.author
+            if target.bot:
+                await ctx.reply("🤖 ბოტებს საბანკო ანგარიში არ აქვთ.")
+                return
+            profile = self.store.get_user(ctx.guild.id, target.id)
+            net_sign = "+" if profile.casino_net >= 0 else ""
+            inv_lines = [
+                f"{SHOP_ITEMS[k]['name']} **×{qty}**"
+                for k, qty in profile.items.items()
+                if k in SHOP_ITEMS and qty > 0
+            ]
+            embed = discord.Embed(
+                title=f"💳 {target.display_name}-ის პროფილი",
+                color=0x2ECC71,
+            )
+            embed.add_field(name="💰 ბალანსი", value=f"**{profile.balance:,}{CURRENCY}**", inline=True)
+            embed.add_field(name="🔥 Daily Streak", value=f"**{profile.daily_streak}** დღე", inline=True)
+            embed.add_field(
+                name="🎰 კაზინო",
+                value=f"მოგება: **{profile.casino_wins}** | წაგება: **{profile.casino_losses}** | ნეტო: `{net_sign}{profile.casino_net:,}{CURRENCY}`",
+                inline=False,
+            )
+            embed.add_field(
+                name="⚖️ სასამართლო",
+                value=f"დამნაშავე: **{profile.court_guilty}** | გამართლებული: **{profile.court_not_guilty}**",
+                inline=True,
+            )
+            embed.add_field(
+                name="🎒 ინვენტარი",
+                value="\n".join(inv_lines) if inv_lines else "*ცარიელია (`!shop`)*",
+                inline=False,
+            )
+            if self.scapegoat_user_id and target.id == self.scapegoat_user_id:
+                sg = self.store.get_scapegoat_stats(ctx.guild.id)
+                embed.add_field(
+                    name="🐐 სასჯელები & Assembly",
+                    value=(
+                        f"დასჯილია: **{sg.total_blames}** | შეწყალებულია: **{sg.total_pardons}**\n"
+                        f"ASM ბილეთები: აღებული **{sg.asm_accepted}** • Segfault **{sg.asm_refused}**"
+                    ),
+                    inline=False,
+                )
+            await ctx.send(embed=embed)
+
+        @self.command(name="daily", aliases=["დღიური"])
+        @commands.guild_only()
+        async def daily_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            now = self.now()
+            today_str = now.strftime("%Y-%m-%d")
+            yesterday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+            profile = self.store.get_user(ctx.guild.id, ctx.author.id)
+
+            if profile.last_daily_date == today_str:
+                tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                rem = int((tomorrow - now).total_seconds())
+                await ctx.reply(f"⏳ დღევანდელი ბონუსი უკვე აიღე! შემდეგი ხელმისაწვდომია `{format_duration_short(rem)}`-ში.")
+                return
+
+            if profile.last_daily_date == yesterday_str:
+                profile.daily_streak += 1
+            else:
+                profile.daily_streak = 1
+
+            bonus = min(DAILY_STREAK_MAX_BONUS, (profile.daily_streak - 1) * DAILY_STREAK_STEP)
+            reward = DAILY_BASE_REWARD + bonus
+            profile.last_daily_date = today_str
+            profile.balance += reward
+            self.store.save()
+
+            streak_txt = f" (🔥 სტრიქი: **{profile.daily_streak}** დღე, ბონუსი `+{bonus}{CURRENCY}`)" if bonus > 0 else ""
+            await ctx.reply(
+                f"🎁 დაგერიცხა **+{reward:,}{CURRENCY}**{streak_txt}!\n"
+                f"💳 ახალი ბალანსი: **{profile.balance:,}{CURRENCY}**"
+            )
+
+        @self.command(name="work", aliases=["მუშაობა"])
+        @commands.guild_only()
+        async def work_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            now = self.now()
+            profile = self.store.get_user(ctx.guild.id, ctx.author.id)
+            if profile.last_work_at:
+                try:
+                    last_dt = datetime.fromisoformat(profile.last_work_at)
+                    elapsed = (now - last_dt).total_seconds()
+                    if elapsed < WORK_COOLDOWN_SECONDS:
+                        rem = int(WORK_COOLDOWN_SECONDS - elapsed)
+                        await ctx.reply(f"😴 ცოტა დაისვენე — შემდეგი `!work` `{format_duration_short(rem)}`-ში.")
+                        return
+                except ValueError:
+                    pass
+
+            if self.scapegoat_user_id and ctx.author.id == self.scapegoat_user_id and random.random() < 0.60:
+                job_desc, low, high = random.choice(ASM_WORK_JOBS)
+            else:
+                job_desc, low, high = random.choice(WORK_JOBS)
+            earned = random.randint(low, high)
+            profile.balance += earned
+            profile.last_work_at = now.isoformat(timespec="seconds")
+            self.store.save()
+            await ctx.reply(
+                f"💼 {job_desc} და გამოიმუშავე **+{earned:,}{CURRENCY}**!\n"
+                f"💳 ბალანსი: **{profile.balance:,}{CURRENCY}**"
+            )
+
+        @self.command(name="pay", aliases=["give", "გადარიცხვა"])
+        @commands.guild_only()
+        async def pay_cmd(ctx: commands.Context, member: discord.Member, amount: int) -> None:
+            assert ctx.guild is not None
+            if member.bot or member.id == ctx.author.id:
+                await ctx.reply("❌ საკუთარ თავს ან ბოტს ფულს ვერ გადაურიცხავ.")
+                return
+            if amount <= 0:
+                await ctx.reply("❌ თანხა 0-ზე მეტი უნდა იყოს.")
+                return
+            sender = self.store.get_user(ctx.guild.id, ctx.author.id)
+            if sender.balance < amount:
+                await ctx.reply(f"❌ არასაკმარისი ბალანსი (გაქვს `{sender.balance:,}{CURRENCY}`).")
+                return
+            self.store.adjust_balance(ctx.guild.id, ctx.author.id, -amount)
+            self.store.adjust_balance(ctx.guild.id, member.id, amount)
+            await ctx.reply(
+                f"💸 {ctx.author.mention}-მ გადაურიცხა **{amount:,}{CURRENCY}** → {member.mention}-ს!"
+            )
+
+        @self.command(name="rob", aliases=["ძარცვა"])
+        @commands.guild_only()
+        async def rob_cmd(ctx: commands.Context, target: discord.Member) -> None:
+            assert ctx.guild is not None
+            if target.bot or target.id == ctx.author.id:
+                await ctx.reply("❌ საკუთარ თავს ან ბოტს ვერ გაძარცვავ.")
+                return
+            now = self.now()
+            robber = self.store.get_user(ctx.guild.id, ctx.author.id)
+            if robber.last_rob_at:
+                try:
+                    last_dt = datetime.fromisoformat(robber.last_rob_at)
+                    elapsed = (now - last_dt).total_seconds()
+                    if elapsed < ROB_COOLDOWN_SECONDS:
+                        rem = int(ROB_COOLDOWN_SECONDS - elapsed)
+                        await ctx.reply(f"🚔 პოლიცია ჯერ კიდევ გეძებს — სცადე `{format_duration_short(rem)}`-ში.")
+                        return
+                except ValueError:
+                    pass
+
+            victim = self.store.get_user(ctx.guild.id, target.id)
+            if robber.balance < 100:
+                await ctx.reply(f"❌ ძარცვისთვის მინიმუმ `100{CURRENCY}` უნდა გქონდეს (ჯარიმის რისკისთვის).")
+                return
+            if victim.balance < 100:
+                await ctx.reply(f"😬 {target.display_name}-ს თითქმის არაფერი აქვს (`{victim.balance:,}{CURRENCY}`) — შეეშვი.")
+                return
+
+            robber.last_rob_at = now.isoformat(timespec="seconds")
+            self.store.save()
+
+            # Check Shield counter-item
+            if self.store.consume_item(ctx.guild.id, target.id, "shield"):
+                fine = min(ROB_SHIELD_FINE, robber.balance)
+                self.store.adjust_balance(ctx.guild.id, ctx.author.id, -fine)
+                self.store.adjust_balance(ctx.guild.id, target.id, fine)
+                await ctx.reply(
+                    f"🛡️ **{target.display_name}-ის ძარცვის ფარი გააქტიურდა!**\n"
+                    f"ჩავარდი და ჯარიმად გადაუხადე **`{fine:,}{CURRENCY}`** → {target.mention}-ს!"
+                )
+                return
+
+            if random.random() < 0.45:
+                pct = random.uniform(0.10, 0.25)
+                stolen = min(1_500, max(50, int(victim.balance * pct)))
+                stolen = min(stolen, victim.balance)
+                self.store.adjust_balance(ctx.guild.id, target.id, -stolen)
+                self.store.adjust_balance(ctx.guild.id, ctx.author.id, stolen)
+                await ctx.reply(
+                    f"🥷 **წარმატებული ძარცვა!** {target.mention}-ს ჯიბიდან აწაპნე **+{stolen:,}{CURRENCY}**!"
+                )
+            else:
+                fine = min(random.randint(150, 300), robber.balance)
+                self.store.adjust_balance(ctx.guild.id, ctx.author.id, -fine)
+                self.store.adjust_balance(ctx.guild.id, target.id, fine)
+                await ctx.reply(
+                    f"🚨 **დაგიჭირეს!** {target.mention}-მ შეგნიშნა და კომპენსაციად გადაუხადე **`{fine:,}{CURRENCY}`**!"
+                )
+
+        @self.command(name="rich", aliases=["top", "მდიდრები", "lb"])
+        @commands.guild_only()
+        async def rich_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            g_users = self.store.users.get(ctx.guild.id, {})
+            if not g_users:
+                await ctx.reply("ჯერ არავის აქვს ბალანსი — დაწერე `!daily`!")
+                return
+            ranked = sorted(g_users.items(), key=lambda kv: kv[1].balance, reverse=True)[:10]
+            medals = ["🥇", "🥈", "🥉"]
+            lines = []
+            for idx, (uid, prof) in enumerate(ranked):
+                badge = medals[idx] if idx < 3 else f"`#{idx + 1}`"
+                net_sign = "+" if prof.casino_net >= 0 else ""
+                lines.append(
+                    f"{badge} <@{uid}> — **{prof.balance:,}{CURRENCY}** *(კაზინო: `{net_sign}{prof.casino_net:,}{CURRENCY}`)*"
+                )
+            embed = discord.Embed(
+                title="👑 სერვერის ყველაზე მდიდრები",
+                description="\n".join(lines),
+                color=0xF1C40F,
+            )
+            await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+        @self.command(name="shop", aliases=["მაღაზია"])
+        @commands.guild_only()
+        async def shop_cmd(ctx: commands.Context) -> None:
+            embed = discord.Embed(
+                title="🛒 სერვერის მაღაზია",
+                description="საყიდლად დაწერე `!buy <კოდი>` (მაგ: `!buy shield`).",
+                color=0x3498DB,
+            )
+            for key, info in SHOP_ITEMS.items():
+                embed.add_field(
+                    name=f"{info['name']} — `{info['price']:,}{CURRENCY}`  (`{key}`)",
+                    value=info["description"],
+                    inline=False,
+                )
+            await ctx.send(embed=embed)
+
+        @self.command(name="buy", aliases=["ყიდვა"])
+        @commands.guild_only()
+        async def buy_cmd(ctx: commands.Context, item_key: str) -> None:
+            assert ctx.guild is not None
+            key = item_key.strip().lower()
+            if key not in SHOP_ITEMS:
+                keys_str = ", ".join(f"`{k}`" for k in SHOP_ITEMS)
+                await ctx.reply(f"❌ ასეთი ნივთი არ არსებობს. აირჩიე: {keys_str}")
+                return
+            info = SHOP_ITEMS[key]
+            price = int(info["price"])
+            profile = self.store.get_user(ctx.guild.id, ctx.author.id)
+            if profile.balance < price:
+                await ctx.reply(
+                    f"❌ არასაკმარისი ბალანსი! `{info['name']}` ღირს `{price:,}{CURRENCY}` (გაქვს `{profile.balance:,}{CURRENCY}`)."
+                )
+                return
+            self.store.adjust_balance(ctx.guild.id, ctx.author.id, -price)
+            qty = self.store.add_item(ctx.guild.id, ctx.author.id, key, 1)
+            await ctx.reply(
+                f"✅ იყიდე **{info['name']}** `{price:,}{CURRENCY}`-ად! (ინვენტარში გაქვს: `×{qty}`)"
+            )
+
+        @self.command(name="setnick", aliases=["ნიკი"])
+        @commands.guild_only()
+        async def setnick_cmd(ctx: commands.Context, target: discord.Member, *, new_nick: str) -> None:
+            assert ctx.guild is not None
+            profile = self.store.get_user(ctx.guild.id, ctx.author.id)
+            if profile.items.get("nick", 0) <= 0:
+                await ctx.reply("❌ ნიკნეიმის ბილეთი არ გაქვს! იყიდე მაღაზიაში: `!buy nick`.")
+                return
+            cleaned_nick = new_nick.strip()
+            if not (1 <= len(cleaned_nick) <= 32):
+                await ctx.reply("❌ ნიკნეიმი უნდა იყოს 1-დან 32 სიმბოლომდე.")
+                return
+            ok, reason = _can_bot_moderate(ctx.guild, target, "manage_nicknames")
+            if not ok:
+                await ctx.reply(f"❌ {reason} *(ბილეთი არ დახარჯულა)*")
+                return
+            try:
+                await target.edit(nick=cleaned_nick, reason=f"!setnick by {ctx.author}")
+            except discord.HTTPException:
+                await ctx.reply("❌ ნიკნეიმის შეცვლა ვერ მოხერხდა *(ბილეთი არ დახარჯულა)*.")
+                return
+            self.store.consume_item(ctx.guild.id, ctx.author.id, "nick")
+            await ctx.reply(f"🏷️ {target.mention}-ს ნიკნეიმი შეიცვალა → **`{cleaned_nick}`**!")
+
+        @self.command(name="jail", aliases=["ციხე"])
+        @commands.guild_only()
+        async def jail_cmd(ctx: commands.Context, target: discord.Member) -> None:
+            assert ctx.guild is not None
+            if target.id == ctx.author.id:
+                await ctx.reply("❌ საკუთარ თავს ციხეში ვერ ჩასვამ.")
+                return
+            profile = self.store.get_user(ctx.guild.id, ctx.author.id)
+            if profile.items.get("jail", 0) <= 0:
+                await ctx.reply("❌ ციხის ბილეთი არ გაქვს! იყიდე მაღაზიაში: `!buy jail`.")
+                return
+            ok, reason = _can_bot_moderate(ctx.guild, target, "moderate_members")
+            if not ok:
+                await ctx.reply(f"❌ {reason} *(ბილეთი არ დახარჯულა)*")
+                return
+            try:
+                await target.timeout(timedelta(minutes=1), reason=f"!jail ticket by {ctx.author}")
+            except discord.HTTPException:
+                await ctx.reply("❌ timeout-ის დადება ვერ მოხერხდა *(ბილეთი არ დახარჯულა)*.")
+                return
+            self.store.consume_item(ctx.guild.id, ctx.author.id, "jail")
+            await ctx.reply(f"🔨 {target.mention} გაიგზავნა 1-წუთიან ციხეში {ctx.author.mention}-ის ბილეთით!")
+
+        # ---- CASINO & DUELS & BETS ----
+        @self.command(name="bj", aliases=["blackjack", "ბლექჯეკი"])
+        @commands.guild_only()
+        async def blackjack_cmd(ctx: commands.Context, bet_raw: str) -> None:
+            assert ctx.guild is not None
+            profile = self.store.get_user(ctx.guild.id, ctx.author.id)
+            bet, err = parse_bet_amount(bet_raw, profile.balance)
+            if bet is None:
+                await ctx.reply(f"❌ {err}")
+                return
+
+            self.store.adjust_balance(ctx.guild.id, ctx.author.id, -bet)
+            view = BlackjackView(self.store, ctx.guild.id, ctx.author, bet)
+
+            if hand_value(view.player_hand) == 21:
+                embed = view.settle(natural_check=True)
+                await ctx.send(embed=embed, view=view)
+                return
+
+            msg = await ctx.send(embed=view.build_embed(), view=view)
+            view.message = msg
+
+        @self.command(name="rl", aliases=["roulette", "რულეტკა"])
+        @commands.guild_only()
+        async def roulette_cmd(ctx: commands.Context, bet_raw: str, choice: str) -> None:
+            assert ctx.guild is not None
+            profile = self.store.get_user(ctx.guild.id, ctx.author.id)
+            bet, err = parse_bet_amount(bet_raw, profile.balance)
+            if bet is None:
+                await ctx.reply(f"❌ {err}")
+                return
+            parsed = parse_roulette_choice(choice)
+            if parsed is None:
+                await ctx.reply(
+                    "❌ აირჩიე: `წითელი`/`red`, `შავი`/`black`, `მწვანე`/`green`, `ლუწი`/`even`, `კენტი`/`odd` ან რიცხვი `0-36`."
+                )
+                return
+
+            choice_type, choice_val = parsed
+            self.store.adjust_balance(ctx.guild.id, ctx.author.id, -bet)
+            rolled = random.randint(0, 36)
+            _, dot = roulette_color(rolled)
+            payout = evaluate_roulette(choice_type, choice_val, rolled, bet)
+
+            if payout > 0:
+                profit = payout - bet
+                new_bal = self.store.adjust_balance(ctx.guild.id, ctx.author.id, payout)
+                self.store.record_casino_result(ctx.guild.id, ctx.author.id, profit)
+                embed = discord.Embed(
+                    title=f"🎡 რულეტკა — დაჯდა {dot} **{rolled}**!",
+                    description=f"🏆 მოიგე **+{profit:,}{CURRENCY}** (სულ დაგერიცხა `{payout:,}{CURRENCY}`)!",
+                    color=0x57F287,
+                )
+            else:
+                new_bal = self.store.get_user(ctx.guild.id, ctx.author.id).balance
+                self.store.record_casino_result(ctx.guild.id, ctx.author.id, -bet)
+                embed = discord.Embed(
+                    title=f"🎡 რულეტკა — დაჯდა {dot} **{rolled}**!",
+                    description=f"💀 წააგე `{bet:,}{CURRENCY}`.",
+                    color=0xED4245,
+                )
+            embed.set_footer(text=f"{ctx.author.display_name} • ბალანსი: {new_bal:,}{CURRENCY}")
+            await ctx.send(embed=embed)
+
+        @self.command(name="cf", aliases=["coinflip", "მონეტა"])
+        @commands.guild_only()
+        async def coinflip_cmd(ctx: commands.Context, bet_raw: str, side: str = "heads") -> None:
+            assert ctx.guild is not None
+            profile = self.store.get_user(ctx.guild.id, ctx.author.id)
+            bet, err = parse_bet_amount(bet_raw, profile.balance)
+            if bet is None:
+                await ctx.reply(f"❌ {err}")
+                return
+            chosen = parse_coin_side(side)
+            if chosen is None:
+                await ctx.reply("❌ აირჩიე `არიოლი` (`heads`) ან `რეშკა` (`tails`).")
+                return
+
+            self.store.adjust_balance(ctx.guild.id, ctx.author.id, -bet)
+            landed = random.choice(["heads", "tails"])
+            landed_ka = "არიოლი 🪙" if landed == "heads" else "რეშკა 🪙"
+
+            if landed == chosen:
+                new_bal = self.store.adjust_balance(ctx.guild.id, ctx.author.id, bet * 2)
+                self.store.record_casino_result(ctx.guild.id, ctx.author.id, bet)
+                embed = discord.Embed(
+                    title=f"🪙 მონეტა — დაჯდა {landed_ka}",
+                    description=f"🎉 მოიგე **+{bet:,}{CURRENCY}**!",
+                    color=0x57F287,
+                )
+            else:
+                new_bal = self.store.get_user(ctx.guild.id, ctx.author.id).balance
+                self.store.record_casino_result(ctx.guild.id, ctx.author.id, -bet)
+                embed = discord.Embed(
+                    title=f"🪙 მონეტა — დაჯდა {landed_ka}",
+                    description=f"💀 წააგე `{bet:,}{CURRENCY}`.",
+                    color=0xED4245,
+                )
+            embed.set_footer(text=f"{ctx.author.display_name} • ბალანსი: {new_bal:,}{CURRENCY}")
+            await ctx.send(embed=embed)
+
+        @self.command(name="duel", aliases=["დუელი"])
+        @commands.guild_only()
+        async def duel_cmd(ctx: commands.Context, opponent: discord.Member, bet_raw: str) -> None:
+            assert ctx.guild is not None
+            if opponent.bot or opponent.id == ctx.author.id:
+                await ctx.reply("❌ საკუთარ თავს ან ბოტს დუელში ვერ გამოიწვევ.")
+                return
+            c_bal = self.store.get_user(ctx.guild.id, ctx.author.id).balance
+            bet, err = parse_bet_amount(bet_raw, c_bal)
+            if bet is None:
+                await ctx.reply(f"❌ {err}")
+                return
+            o_bal = self.store.get_user(ctx.guild.id, opponent.id).balance
+            if o_bal < bet:
+                await ctx.reply(
+                    f"❌ {opponent.display_name}-ს არ ჰყოფნის `{bet:,}{CURRENCY}` (აქვს `{o_bal:,}{CURRENCY}`)."
+                )
+                return
+
+            view = DuelView(self.store, ctx.guild.id, ctx.author, opponent, bet)
+            msg = await ctx.send(
+                content=opponent.mention,
+                embed=view.build_challenge_embed(),
+                view=view,
+            )
+            view.message = msg
+
+        @self.command(name="bet", aliases=["ფსონი"])
+        @commands.guild_only()
+        async def bet_cmd(ctx: commands.Context, *, question: str) -> None:
+            assert ctx.guild is not None
+            cleaned = question.strip()
+            if len(cleaned) < 4:
+                await ctx.reply("❌ კითხვა ძალიან მოკლეა — მაგ: `!bet დააგვიანებს თუ არა ნიკა დღეს?`")
+                return
+            market = self.store.create_prediction(
+                guild_id=ctx.guild.id,
+                channel_id=ctx.channel.id,
+                creator_id=ctx.author.id,
+                question=cleaned,
+                now=self.now(),
+            )
+            view = PredictionView(self.store, ctx.guild.id, market.id)
+            await ctx.send(embed=build_prediction_embed(market), view=view)
+
+        @self.command(name="betin")
+        @commands.guild_only()
+        async def betin_cmd(ctx: commands.Context, market_id: int, side_raw: str, amount_raw: str) -> None:
+            assert ctx.guild is not None
+            side = _parse_yes_no_side(side_raw)
+            if side is None:
+                await ctx.reply("❌ მხარე მიუთითე როგორც `კი` (`yes`) ან `არა` (`no`).")
+                return
+            bal = self.store.get_user(ctx.guild.id, ctx.author.id).balance
+            amount, err = parse_bet_amount(amount_raw, bal)
+            if amount is None:
+                await ctx.reply(f"❌ {err}")
+                return
+            ok, place_err = self.store.place_prediction_bet(
+                guild_id=ctx.guild.id,
+                market_id=market_id,
+                user_id=ctx.author.id,
+                side=side,
+                amount=amount,
+            )
+            if not ok:
+                await ctx.reply(f"❌ {place_err}")
+                return
+            market = self.store.get_prediction(ctx.guild.id, market_id)
+            side_ka = "✅ კი" if side == "yes" else "❌ არა"
+            assert market is not None
+            await ctx.reply(
+                f"🎟️ დაიდო **`{amount:,}{CURRENCY}`** ფსონზე `#{market_id}` ({side_ka})! "
+                f"საერთო ბანკი: `{market.total_pool:,}{CURRENCY}`."
+            )
+
+        @self.command(name="betclose")
+        @commands.guild_only()
+        async def betclose_cmd(ctx: commands.Context, market_id: int, result_raw: str) -> None:
+            assert ctx.guild is not None
+            market = self.store.get_prediction(ctx.guild.id, market_id)
+            if market is None:
+                await ctx.reply(f"❌ ფსონი `#{market_id}` ვერ მოიძებნა.")
+                return
+            is_admin = isinstance(ctx.author, discord.Member) and ctx.author.guild_permissions.administrator
+            if ctx.author.id != market.creator_id and not is_admin:
+                await ctx.reply("🚫 ფსონის დახურვა მხოლოდ შემქმნელს ან Administrator-ს შეუძლია.")
+                return
+
+            cleaned = result_raw.strip().lower()
+            if cleaned in {"cancel", "refund", "გაუქმება"}:
+                winner: Optional[str] = None
+            else:
+                winner = _parse_yes_no_side(cleaned)
+                if winner is None:
+                    await ctx.reply("❌ მიუთითე `კი`, `არა` ან `გაუქმება`.")
+                    return
+
+            ok, err, payouts = self.store.resolve_prediction(ctx.guild.id, market_id, winner)
+            if not ok:
+                await ctx.reply(f"❌ {err}")
+                return
+            await ctx.send(embed=build_prediction_embed(market, payouts=payouts))
+
+        @self.command(name="bets", aliases=["ფსონები"])
+        @commands.guild_only()
+        async def bets_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            open_markets = [
+                m for m in self.store.predictions.get(ctx.guild.id, []) if m.status == "open"
+            ]
+            if not open_markets:
+                await ctx.reply("📊 ღია ფსონები არ არის — შექმენი ახალი: `!bet <კითხვა>`")
+                return
+            lines = [
+                f"`#{m.id}` **{m.question}** — 💰 `{m.total_pool:,}{CURRENCY}` (✅ `{m.total_yes:,}` / ❌ `{m.total_no:,}`)"
+                for m in open_markets[-10:]
+            ]
+            embed = discord.Embed(
+                title="📊 ღია ფსონები",
+                description="\n".join(lines),
+                color=0x5865F2,
+            )
+            embed.set_footer(text="მონაწილეობა: !betin <id> <კი|არა> <თანხა>")
+            await ctx.send(embed=embed)
+
+        # ---- SERVER COURT (AI JUDGE) ----
+        @self.command(name="sue", aliases=["სასამართლო", "ჩივილი"])
+        @commands.guild_only()
+        async def sue_cmd(ctx: commands.Context, defendant: discord.Member, *, charge: str) -> None:
+            assert ctx.guild is not None
+            if defendant.bot or defendant.id == ctx.author.id:
+                await ctx.reply("❌ საკუთარ თავს ან ბოტს ვერ უჩივლებ.")
+                return
+            cleaned_charge = charge.strip()
+            if len(cleaned_charge) < 3:
+                await ctx.reply("❌ ბრალდება ჩაწერე — მაგ: `!sue @user დააგვიანა თამაშზე`")
+                return
+            if contains_self_harm_signal(cleaned_charge):
+                await ctx.reply(SELF_HARM_SUPPORT_MESSAGE, allowed_mentions=discord.AllowedMentions.none())
+                return
+
+            now = self.now()
+            last_sue = self._sue_user_last_call.get(ctx.author.id)
+            if last_sue is not None:
+                elapsed = (now - last_sue).total_seconds()
+                if elapsed < SUE_COOLDOWN_SECONDS:
+                    rem = int(SUE_COOLDOWN_SECONDS - elapsed)
+                    await ctx.reply(f"⚖️ შემდეგი სარჩელის შეტანა შეგიძლია `{rem}` წამში.")
+                    return
+
+            if ctx.channel.id in self._active_trials:
+                await ctx.reply("⚖️ ამ არხში უკვე მიმდინარეობს სასამართლო სხდომა — დაელოდე განაჩენს!")
+                return
+
+            self._sue_user_last_call[ctx.author.id] = now
+            self._active_trials.add(ctx.channel.id)
+
+            is_sg_defendant = self.scapegoat_user_id is not None and defendant.id == self.scapegoat_user_id
+
+            async def _judge_cb(
+                c_charge: str,
+                c_verdict: str,
+                c_guilty: int,
+                c_not_guilty: int,
+                c_fine: int,
+                c_lawyer: bool,
+            ) -> Optional[str]:
+                try:
+                    return await self._generate_judge_comment(
+                        requester_id=ctx.author.id,
+                        charge=c_charge,
+                        verdict=c_verdict,
+                        guilty_votes=c_guilty,
+                        not_guilty_votes=c_not_guilty,
+                        fine=c_fine,
+                        used_lawyer=c_lawyer,
+                        is_scapegoat_defendant=is_sg_defendant,
+                    )
+                finally:
+                    self._active_trials.discard(ctx.channel.id)
+
+            view = CourtTrialView(
+                store=self.store,
+                guild_id=ctx.guild.id,
+                plaintiff=ctx.author,
+                defendant=defendant,
+                charge=cleaned_charge,
+                date_str=now.strftime("%Y-%m-%d"),
+                judge_callback=_judge_cb,
+                scapegoat_id=self.scapegoat_user_id,
+                scapegoat_name=self.scapegoat_name,
+                timeout=60.0,
+            )
+            try:
+                msg = await ctx.send(
+                    content=f"⚖️ {defendant.mention}, შენზე საჩივარი შემოვიდა!",
+                    embed=view.build_trial_embed(),
+                    view=view,
+                )
+                view.message = msg
+            except Exception:
+                self._active_trials.discard(ctx.channel.id)
+                raise
+
+        @self.command(name="cases", aliases=["საქმეები"])
+        @commands.guild_only()
+        async def cases_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            clist = self.store.cases.get(ctx.guild.id, [])
+            if not clist:
+                await ctx.reply("⚖️ სასამართლო არქივი ჯერ ცარიელია — გახსენი საქმე: `!sue @user <ბრალდება>`")
+                return
+            lines = []
+            for case in reversed(clist[-8:]):
+                badge = "🔨 დამნაშავე" if case.verdict == "guilty" else "🕊️ გამართლდა"
+                lines.append(
+                    f"`#{case.id}` ({case.date}) {badge} • <@{case.defendant_id}> "
+                    f"(მოსარჩელე <@{case.plaintiff_id}>) — *{case.charge[:80]}* "
+                    f"[`{case.guilty_votes}:{case.not_guilty_votes}`, `{case.fine:,}{CURRENCY}`]"
+                )
+            embed = discord.Embed(
+                title="⚖️ ბოლო სასამართლო საქმეები",
+                description="\n".join(lines),
+                color=0xE67E22,
+            )
+            await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+        # ---- SCAPEGOAT (!blame) & ASSEMBLY TICKET (!asm) ----
+        @self.command(name="blame", aliases=["დაისაჯოს", "იკოლოზი", "დაბრალება"])
+        @commands.guild_only()
+        async def blame_cmd(ctx: commands.Context, *, reason: str = "") -> None:
+            assert ctx.guild is not None
+            if not self.scapegoat_user_id:
+                await ctx.reply("ℹ️ განტევების ვაცი გამორთულია (`SCAPEGOAT_USER_ID`).")
+                return
+            now = self.now()
+            last_call = self._blame_user_last_call.get(ctx.author.id)
+            if last_call is not None:
+                elapsed = (now - last_call).total_seconds()
+                if elapsed < BLAME_COOLDOWN_SECONDS:
+                    rem = max(1, int(BLAME_COOLDOWN_SECONDS - elapsed))
+                    await ctx.reply(f"⏳ ცოტა ამოასუნთქე {self.scapegoat_name} — შემდეგი `!blame` `{rem}` წამში.")
+                    return
+
+            cleaned_reason = reason.strip() or random.choice(DEFAULT_BLAME_REASONS)
+            if contains_self_harm_signal(cleaned_reason):
+                await ctx.reply(SELF_HARM_SUPPORT_MESSAGE, allowed_mentions=discord.AllowedMentions.none())
+                return
+
+            self._blame_user_last_call[ctx.author.id] = now
+            blame_num = self.store.record_scapegoat_blame(ctx.guild.id)
+            view = BlameOrderView(
+                store=self.store,
+                guild_id=ctx.guild.id,
+                accuser=ctx.author,
+                scapegoat_id=self.scapegoat_user_id,
+                scapegoat_name=self.scapegoat_name,
+                reason=cleaned_reason,
+                punishment=pick_asm_punishment(),
+                blame_number=blame_num,
+            )
+            msg = await ctx.send(
+                embed=view.build_embed(),
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            view.message = msg
+
+        @self.command(name="asm", aliases=["assembly", "ასემბლი"])
+        @commands.guild_only()
+        async def asm_cmd(ctx: commands.Context, *, project: str = "") -> None:
+            assert ctx.guild is not None
+            if not self.scapegoat_user_id:
+                await ctx.reply("ℹ️ Assembly ბილეთების სამიზნე გამორთულია (`SCAPEGOAT_USER_ID`).")
+                return
+            now = self.now()
+            last_call = self._asm_user_last_call.get(ctx.author.id)
+            if last_call is not None:
+                elapsed = (now - last_call).total_seconds()
+                if elapsed < ASM_COOLDOWN_SECONDS:
+                    rem = max(1, int(ASM_COOLDOWN_SECONDS - elapsed))
+                    await ctx.reply(f"⏳ ბექლოგი უკვე სავსეა — შემდეგი `!asm` ბილეთი `{rem}` წამში.")
+                    return
+
+            cleaned_project = project.strip() or random.choice(DEFAULT_ASM_PROJECTS)
+            if contains_self_harm_signal(cleaned_project):
+                await ctx.reply(SELF_HARM_SUPPORT_MESSAGE, allowed_mentions=discord.AllowedMentions.none())
+                return
+
+            self._asm_user_last_call[ctx.author.id] = now
+            ticket_num = self.store.create_asm_ticket_number(ctx.guild.id)
+            view = AsmTicketView(
+                store=self.store,
+                guild_id=ctx.guild.id,
+                requester=ctx.author,
+                scapegoat_id=self.scapegoat_user_id,
+                scapegoat_name=self.scapegoat_name,
+                ticket_number=ticket_num,
+                project=cleaned_project,
+                now_provider=self.now,
+            )
+            msg = await ctx.send(
+                embed=view.build_embed(),
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            view.message = msg
+
+        # ---- QUOTE MUSEUM & WHO SAID IT ----
+        @self.command(name="quote", aliases=["ციტატა"])
+        @commands.guild_only()
+        async def quote_cmd(ctx: commands.Context, *, args: str = "") -> None:
+            assert ctx.guild is not None
+            now_date = self.now().strftime("%Y-%m-%d")
+
+            # Mode 1: Reply to an existing message
+            if ctx.message.reference and ctx.message.reference.message_id:
+                ref_msg = ctx.message.reference.resolved
+                if not isinstance(ref_msg, discord.Message):
+                    try:
+                        ref_msg = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+                    except discord.HTTPException:
+                        ref_msg = None
+                if ref_msg is None:
+                    await ctx.reply("❌ მესიჯის წაკითხვა ვერ მოხერხდა.")
+                    return
+                if ref_msg.author.bot:
+                    await ctx.reply("🤖 ბოტის მესიჯები მუზეუმში არ ინახება.")
+                    return
+                quote_text = ref_msg.clean_content.strip()
+                if not quote_text:
+                    await ctx.reply("❌ ამ მესიჯში ტექსტი არ არის.")
+                    return
+
+                entry = self.store.add_quote(
+                    guild_id=ctx.guild.id,
+                    author_id=ref_msg.author.id,
+                    author_name=ref_msg.author.display_name,
+                    text=quote_text,
+                    saved_by=ctx.author.display_name,
+                    date_str=now_date,
+                    message_url=ref_msg.jump_url,
+                )
+                await ctx.send(content="✅ ციტატა შეინახა მუზეუმში!", embed=build_quote_embed(entry))
+                return
+
+            # Mode 2: Manual `!quote @user <text>`
+            if not ctx.message.mentions:
+                await ctx.reply(
+                    "❓ გამოყენება: უპასუხე (Reply) მესიჯს `!quote`-ით, ან დაწერე `!quote @user ციტატის ტექსტი`."
+                )
+                return
+            target = ctx.message.mentions[0]
+            if target.bot:
+                await ctx.reply("🤖 ბოტის ციტატები მუზეუმში არ ინახება.")
+                return
+            cleaned_text = re.sub(rf"<@!?{target.id}>", "", args).strip().strip('"\'«»')
+            if not cleaned_text:
+                await ctx.reply("❌ ციტატის ტექსტი ცარიელია.")
+                return
+
+            entry = self.store.add_quote(
+                guild_id=ctx.guild.id,
+                author_id=target.id,
+                author_name=target.display_name,
+                text=cleaned_text,
+                saved_by=ctx.author.display_name,
+                date_str=now_date,
+            )
+            await ctx.send(content="✅ ციტატა შეინახა მუზეუმში!", embed=build_quote_embed(entry))
+
+        @self.command(name="q", aliases=["randomquote", "ციტ"])
+        @commands.guild_only()
+        async def random_quote_cmd(ctx: commands.Context, quote_id: Optional[int] = None) -> None:
+            assert ctx.guild is not None
+            qlist = self.store.quotes.get(ctx.guild.id, [])
+            if not qlist:
+                await ctx.reply("📜 მუზეუმი ჯერ ცარიელია — უპასუხე მესიჯს `!quote`-ით!")
+                return
+            if quote_id is not None:
+                entry = next((q for q in qlist if q.id == quote_id), None)
+                if entry is None:
+                    await ctx.reply(f"❌ ციტატა `#{quote_id}` ვერ მოიძებნა.")
+                    return
+            else:
+                entry = random.choice(qlist)
+            await ctx.send(embed=build_quote_embed(entry), allowed_mentions=discord.AllowedMentions.none())
+
+        @self.command(name="quotes", aliases=["ციტატები"])
+        @commands.guild_only()
+        async def quotes_list_cmd(ctx: commands.Context, page: int = 1) -> None:
+            assert ctx.guild is not None
+            qlist = list(reversed(self.store.quotes.get(ctx.guild.id, [])))
+            if not qlist:
+                await ctx.reply("📜 მუზეუმი ჯერ ცარიელია — დაამატე `!quote`-ით!")
+                return
+            per_page = 8
+            total_pages = max(1, (len(qlist) + per_page - 1) // per_page)
+            page = max(1, min(page, total_pages))
+            chunk = qlist[(page - 1) * per_page : page * per_page]
+            lines = [
+                f"`#{q.id}` *\"{q.text[:90]}{'…' if len(q.text) > 90 else ''}\"* — **{q.author_name}**"
+                for q in chunk
+            ]
+            embed = discord.Embed(
+                title=f"📜 ციტატების მუზეუმი (გვერდი {page}/{total_pages})",
+                description="\n".join(lines),
+                color=0xF1C40F,
+            )
+            embed.set_footer(text=f"სულ {len(qlist)} ციტატა • ნახვა: !q <id> • თამაში: !who")
+            await ctx.send(embed=embed)
+
+        @self.command(name="who", aliases=["ვინთქვა"])
+        @commands.guild_only()
+        async def who_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            qlist = self.store.quotes.get(ctx.guild.id, [])
+            picked = pick_who_said_it_round(qlist)
+            if picked is None:
+                await ctx.reply(
+                    "📜 თამაშისთვის საჭიროა მინიმუმ **2 სხვადასხვა ადამიანის** ციტატა! "
+                    "დაამატე მესიჯზე Reply-ით (`!quote`)."
+                )
+                return
+            quote, candidates = picked
+            view = WhoSaidItView(self.store, ctx.guild.id, quote, candidates)
+            msg = await ctx.send(embed=view.build_question_embed(), view=view)
+            view.message = msg
+
+        # ---- AI (!ask, !aiusage) & ADMIN ----
+        @self.command(name="ask", aliases=["ai", "ბოტ"])
+        @commands.guild_only()
+        async def ask_cmd(ctx: commands.Context, *, question: str) -> None:
+            if contains_self_harm_signal(question):
+                await ctx.reply(SELF_HARM_SUPPORT_MESSAGE, allowed_mentions=discord.AllowedMentions.none())
+                return
+            if self.deepseek is None or not self.deepseek.is_configured:
+                await ctx.reply("🤖 DeepSeek AI გამორთულია (`.env`-ში `DEEPSEEK_API_KEY` არ არის მითითებული).")
+                return
+
+            now = self.now()
+            last_call = self._ai_user_last_call.get(ctx.author.id)
+            if last_call is not None and self.ai_user_cooldown_seconds > 0:
+                elapsed = (now - last_call).total_seconds()
+                if elapsed < self.ai_user_cooldown_seconds:
+                    rem = max(1, int(self.ai_user_cooldown_seconds - elapsed))
+                    await ctx.reply(f"⏳ დაელოდე `{rem}` წამი შემდეგ `!ask`-ამდე.")
+                    return
+
+            ok, reason = self.store.can_use_ai(
+                now=now,
+                daily_limit=self.ai_daily_token_limit,
+                monthly_limit=self.ai_monthly_token_limit,
+                user_id=ctx.author.id,
+                user_daily_req_limit=self.ai_user_daily_request_limit,
+                user_daily_token_limit=self.ai_user_daily_token_limit,
+            )
+            if not ok:
+                await ctx.reply(f"🚫 {reason}")
+                return
+
+            self._ai_user_last_call[ctx.author.id] = now
+            async with ctx.typing():
+                result = await self.deepseek.generate_reply(
+                    prompt_text=f"{ctx.author.display_name}: {question.strip()}",
+                    mode="chat",
+                )
+            if result is None or not result.text:
+                await ctx.reply("❌ DeepSeek API დროებით მიუწვდომელია.")
+                return
+
+            self.store.record_ai_usage(now, result.total_tokens, user_id=ctx.author.id)
+            await ctx.reply(result.text, allowed_mentions=discord.AllowedMentions.none())
+
+        @self.command(name="aiusage", aliases=["aistats", "aiusers"])
+        @commands.guild_only()
+        async def aiusage_cmd(ctx: commands.Context) -> None:
+            now = self.now()
+            if self.store.ai_usage.rollover(now):
+                self.store.save()
+            u = self.store.ai_usage
+            enabled = self.deepseek is not None and self.deepseek.is_configured
+            model_name = self.deepseek.model if enabled and self.deepseek else "გამორთულია"
+
+            embed = discord.Embed(
+                title="🤖 DeepSeek AI სტატისტიკა",
+                color=0x5865F2 if enabled else 0x95A5A6,
+            )
+            embed.add_field(name="მოდელი", value=f"`{model_name}`", inline=True)
+            embed.add_field(
+                name=f"დღეს ({u.day})",
+                value=f"`{u.day_tokens:,}` / `{self.ai_daily_token_limit:,}` ტოკ. ({u.day_requests} მოთხ.)",
+                inline=True,
+            )
+            embed.add_field(
+                name=f"თვეში ({u.month})",
+                value=f"`{u.month_tokens:,}` / `{self.ai_monthly_token_limit:,}` ტოკ. ({u.month_requests} მოთხ.)",
+                inline=True,
+            )
+            embed.add_field(
+                name="წევრის დღიური ლიმიტი",
+                value=f"`{self.ai_user_daily_request_limit}` მოთხოვნა • `{self.ai_user_daily_token_limit:,}` ტოკენი",
+                inline=False,
+            )
+
+            if u.user_day_requests:
+                top_users = sorted(
+                    u.user_day_requests.items(),
+                    key=lambda kv: (kv[1], u.user_day_tokens.get(kv[0], 0)),
+                    reverse=True,
+                )[:10]
+                lines = [
+                    f"<@{uid}> — **{reqs}** მოთხოვნა (`{u.user_day_tokens.get(uid, 0):,}` ტოკ.)"
+                    for uid, reqs in top_users
+                ]
+                embed.add_field(name="👥 დღევანდელი მომხმარებლები", value="\n".join(lines), inline=False)
+            else:
+                embed.add_field(name="👥 დღევანდელი მომხმარებლები", value="*დღეს ჯერ არავის გამოუყენებია*", inline=False)
+
+            await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+        @self.command(name="recapnow")
+        @commands.guild_only()
+        @commands.has_permissions(administrator=True)
+        async def recapnow_cmd(ctx: commands.Context) -> None:
+            assert ctx.guild is not None
+            sent = await self.run_daily_recap(guild_id=ctx.guild.id)
+            if sent == 0:
+                await ctx.reply("ℹ️ დღეს ამ სერვერზე დასაჯამებელი აქტივობა ჯერ არ დაგროვილა.")
+
+
+def build_bot_from_env() -> FriendBotV2:
+    load_dotenv()
+    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    deepseek = (
+        DeepSeekClient(
+            api_key=api_key,
+            model=os.getenv("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL).strip() or DEFAULT_DEEPSEEK_MODEL,
+            base_url=os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL).strip() or DEFAULT_DEEPSEEK_BASE_URL,
+            max_output_tokens=_parse_int_env("DEEPSEEK_MAX_OUTPUT_TOKENS", 120),
+        )
+        if api_key
+        else None
+    )
+    return FriendBotV2(
+        announce_hour=_parse_int_env("ANNOUNCE_HOUR", 23),
+        announce_minute=_parse_int_env("ANNOUNCE_MINUTE", 59),
+        tz_name=os.getenv("TIMEZONE", "Asia/Tbilisi").strip() or "Asia/Tbilisi",
+        announce_channel_id=_parse_optional_int_env("ANNOUNCE_CHANNEL_ID"),
+        deepseek=deepseek,
+        ai_daily_token_limit=_parse_int_env("DEEPSEEK_DAILY_TOKEN_LIMIT", 50_000),
+        ai_monthly_token_limit=_parse_int_env("DEEPSEEK_MONTHLY_TOKEN_LIMIT", 500_000),
+        ai_user_daily_request_limit=_parse_int_env("DEEPSEEK_USER_DAILY_REQUEST_LIMIT", 12),
+        ai_user_daily_token_limit=_parse_int_env("DEEPSEEK_USER_DAILY_TOKEN_LIMIT", 4_000),
+        ai_user_cooldown_seconds=_parse_int_env("DEEPSEEK_USER_COOLDOWN_SECONDS", 15),
+        scapegoat_user_id=_parse_int_env("SCAPEGOAT_USER_ID", DEFAULT_SCAPEGOAT_USER_ID),
+        scapegoat_name=os.getenv("SCAPEGOAT_NAME", DEFAULT_SCAPEGOAT_NAME).strip() or DEFAULT_SCAPEGOAT_NAME,
+    )
 
 
 def main() -> None:
-    config = BotConfig.from_env()
-    bot = YapLeaderboardBot(config)
-    register_commands(bot)
-    try:
-        bot.run(config.token)
-    except discord.PrivilegedIntentsRequired:
-        logger.error(
-            "Discord Developer Portal -> Bot-ში ჩართე 'Message Content Intent', "
-            "რომ ბოტმა მესიჯების სიგრძე დაითვალოს!"
-        )
-        raise SystemExit(1)
+    load_dotenv()
+    token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("DISCORD_TOKEN არ არის მითითებული .env ფაილში!")
+    bot = build_bot_from_env()
+    bot.run(token)
 
 
 if __name__ == "__main__":
